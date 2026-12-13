@@ -1,0 +1,29 @@
+# Maintainer: PixelcrafterEXE <57109813+PixelcrafterEXE@users.noreply.github.com>
+pkgname=cadconv
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Convert CAD files with FreeCAD from the command line or the Files context menu; SolidWorks parts with their feature history"
+arch=('any')
+url="https://github.com/PixelcrafterEXE/cadconv"
+license=('MIT')
+depends=('freecad' 'python')
+optdepends=('cadmpeg-bin: SolidWorks .sldprt/.sldasm import, feature history'
+            'nautilus-python: "Convert to" menu in GNOME Files'
+            'libnotify: notifications for the Files menu'
+            'python-olefile: Autodesk Inventor .ipt/.iam import (with the InventorLoader FreeCAD addon)')
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+check() {
+  cd "$pkgname-$pkgver"
+  python -m py_compile cadconv lib/*.py nautilus/*.py
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  install -Dm755 cadconv "$pkgdir/usr/bin/cadconv"
+  install -Dm644 -t "$pkgdir/usr/share/cadconv" lib/*.py
+  install -Dm644 nautilus/cadconv_menu.py "$pkgdir/usr/share/nautilus-python/extensions/cadconv_menu.py"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+  install -Dm644 README.md "$pkgdir/usr/share/doc/$pkgname/README.md"
+}

@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""cadconv - convert CAD files with FreeCAD (any FreeCAD-supported import/export type).
+
+  cadconv [-t FMT] [-o OUTDIR] [-f] [-v] FILE...
+  cadconv --list            show supported import/export formats
+
+  -t FMT   target extension (default: step), e.g. step, iges, brep, stl, obj, 3mf, fcstd
+  -o DIR   output directory (default: next to each input)
+  -f       overwrite existing outputs
+  -v       verbose (show FreeCAD output and tracebacks)
+  --no-history  SolidWorks parts: exact solid only (default with -t fcstd: rebuild the
+                feature history as a PartDesign Body via cadmpeg, checked against the solid)
+  Inventor .ipt (incl. 2027+), .iam assemblies (parts must be in the same folder tree)
+  and ACIS .sat .sab use the InventorLoader addon.
+  SolidWorks .sldprt/.sldasm need cadmpeg (AUR: cadmpeg-bin).
+  Each file is converted in its own FreeCAD process, so a crash only affects that file.
+"""
+import argparse, json, os, signal, subprocess, sys
+__version__ = "0.1.0"
+signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # cadconv --list | head
+
+
+def libdir():
+    """Where cadconv_fc.py lives: $CADCONV_LIB, lib/ next to this script (a checkout),
+    /usr/share/cadconv (the package), or ~/.local/share/cadconv."""
+    here = os.path.dirname(os.path.realpath(__file__))
+    for d in (os.environ.get("CADCONV_LIB"), os.path.join(here, "lib"),
+              os.path.join(here, "..", "share", "cadconv"), os.path.expanduser("~/.local/share/cadconv")):
+        if d and os.path.isfile(os.path.join(d, "cadconv_fc.py")):
+            return os.path.abspath(d)
+    sys.exit("cadconv: cadconv_fc.py not found (set CADCONV_LIB)")
+
+
+p = argparse.ArgumentParser(usage=__doc__)
+p.add_argument("--version", action="version", version=f"cadconv {__version__}")
+p.add_argument("files", nargs="*"); p.add_argument("-t", "--to", default="step")
+p.add_argument("-o", "--outdir"); p.add_argument("-f", "--force", action="store_true")
+p.add_argument("-v", "--verbose", action="store_true"); p.add_argument("--list", action="store_true")
+p.add_argument("--timeout", type=int, default=600, help="seconds per file (default 600)")
+p.add_argument("--no-history", action="store_true",
+               help="SolidWorks parts: import the exact solid only, no feature history")
+a = p.parse_args()
+if not a.files and not a.list: p.print_help(); sys.exit(2)
+script = os.path.join(libdir(), "cadconv_fc.py")
+outdir = os.path.abspath(a.outdir) if a.outdir else None
+if outdir: os.makedirs(outdir, exist_ok=True)
+fmt = a.to.lstrip(".").lower()
+
+def run(files, listing=False):
+    """Run one FreeCAD process; stream its result lines. Returns (rc, reported)."""
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONUNBUFFERED="1", CADCONV_LIB=os.path.dirname(script),
+               CADCONV_ARGS=json.dumps(dict(files=files, fmt=fmt, outdir=outdir,
+                                            force=a.force, verbose=a.verbose, list=listing,
+                                            no_history=a.no_history)))
+    proc = subprocess.Popen(["freecadcmd", script], env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, text=True, errors="replace")
+    reported = False
+    try:
+        for line in proc.stdout:
+            line = line.rstrip("\n")
+            if line.startswith(("cadconv: OK", "cadconv: FAIL")): reported = True
+            if line.startswith("cadconv: SKIP"): reported = "skip"
+            if a.verbose or line.startswith(("cadconv:", "==")) or (listing and line.startswith("  ")):
+                print(line, flush=True)
+        rc = proc.wait(timeout=a.timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill(); return "timeout", reported
+    return rc, reported
+
+if a.list:
+    sys.exit(0 if run([], listing=True)[0] == 0 else 1)
+
+fails = skips = 0
+for f in a.files:
+    f = os.path.abspath(f)
+    if not os.path.isfile(f):
+        print(f"cadconv: FAIL {f}: no such file", flush=True); fails += 1; continue
+    rc, reported = run([f])
+    if reported == "skip":
+        skips += 1
+    elif rc == "timeout":
+        print(f"cadconv: FAIL {f}: timed out after {a.timeout}s", flush=True); fails += 1
+    elif not reported or rc not in (0, 1):
+        why = f"FreeCAD crashed ({signal.Signals(-rc).name})" if isinstance(rc, int) and rc < 0 else \
+              f"FreeCAD crashed (exit {rc}{', SIGSEGV' if rc == 245 else ''})"
+        print(f"cadconv: FAIL {f}: {why}; run with -v for details", flush=True); fails += 1
+    elif rc == 1:
+        fails += 1
+n = len(a.files)
+print(f"cadconv: {n - fails - skips}/{n} converted" + (f", {skips} skipped" if skips else "")
+      + (f", {fails} failed" if fails else ""), flush=True)
+sys.exit(1 if fails else 0)

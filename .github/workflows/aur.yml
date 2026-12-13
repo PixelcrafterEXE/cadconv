@@ -1,0 +1,108 @@
+name: Build and publish to AUR
+
+# Builds, tests and publishes aur/cadconv/PKGBUILD to the AUR.
+# pkgver is __version__ from the cadconv script. To release, bump it and push a tag v<version>.
+# - if the tag v<version> exists, the package is built from that tag's tarball and published
+# - otherwise (version bumped but not tagged yet) it is built and tested from the checkout, but not published
+# Pushes to main that change aur/ (e.g. a pkgrel bump) republish as well.
+# Nothing is pushed to the AUR if the build or the smoke test fails, or if the package did not change.
+#
+# Needs the repository secret AUR_SSH_PRIVATE_KEY: a private key whose public half is
+# registered in the AUR account that maintains the package.
+
+on:
+  push:
+    tags: ['v*']
+    branches: [main]
+    paths: ['aur/**', '.github/workflows/aur.yml']
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Push to the AUR (otherwise only build and test)
+        type: boolean
+        default: true
+
+concurrency:
+  group: aur
+  cancel-in-progress: false
+
+jobs:
+  aur:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install tools
+        run: |
+          pacman -Syu --noconfirm --needed git openssh pacman-contrib python
+          useradd -m builder
+
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set version
+        id: version
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          ver=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' cadconv)
+          sed -i "s/^pkgver=.*/pkgver=$ver/" aur/cadconv/PKGBUILD
+          if git rev-parse -q --verify "refs/tags/v$ver" >/dev/null; then
+            echo "release=true" >> "$GITHUB_OUTPUT"
+            echo "cadconv $ver: building tag v$ver"
+          else
+            # makepkg uses a source file that is already present instead of downloading it
+            git archive --prefix="cadconv-$ver/" -o "aur/cadconv/cadconv-$ver.tar.gz" HEAD
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::tag v$ver does not exist yet, building from this commit without publishing"
+          fi
+
+      - name: Build package
+        run: |
+          chown -R builder: aur
+          su builder -c "cd aur/cadconv && updpkgsums && makepkg --nodeps --cleanbuild --noconfirm"
+
+      - name: Smoke test
+        run: |
+          pacman -S --noconfirm --needed freecad
+          pacman -U --noconfirm aur/cadconv/*.pkg.tar.zst
+          cadconv --version
+          cadconv --list | grep -q '^== Import formats'
+          cd "$(mktemp -d)"
+          QT_QPA_PLATFORM=offscreen freecadcmd -c "import Part; Part.makeBox(10, 20, 30).exportStep('$PWD/box.step')"
+          cadconv -t stl box.step
+          cadconv -t fcstd box.step
+          test -s box.stl && test -s box.fcstd
+
+      - name: Publish to AUR
+        if: steps.version.outputs.release == 'true' && (github.event_name != 'workflow_dispatch' || inputs.publish)
+        env:
+          AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+        run: |
+          [ -n "$AUR_SSH_PRIVATE_KEY" ] || { echo "::error::secret AUR_SSH_PRIVATE_KEY is not set"; exit 1; }
+          install -dm700 ~/.ssh
+          printf '%s\n' "$AUR_SSH_PRIVATE_KEY" > ~/.ssh/aur
+          chmod 600 ~/.ssh/aur
+          # pin the host key published at https://wiki.archlinux.org/title/AUR_submission_guidelines
+          ssh-keyscan -t ed25519 aur.archlinux.org 2>/dev/null > ~/.ssh/known_hosts
+          ssh-keygen -lf ~/.ssh/known_hosts | grep -q "SHA256:RFzBCUItH9LZS0cKB5UE6ceAYhBD5C8GeOBip8Z11+4" \
+            || { echo "::error::unexpected AUR host key"; exit 1; }
+          # ssh looks for known_hosts in the passwd home directory (/root), not in $HOME, so pass both files explicitly
+          export GIT_SSH_COMMAND="ssh -i $HOME/.ssh/aur -o IdentitiesOnly=yes -o UserKnownHostsFile=$HOME/.ssh/known_hosts -o StrictHostKeyChecking=yes"
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          pkg=cadconv
+          rm -rf "/tmp/aur-$pkg"
+          git clone "ssh://aur@aur.archlinux.org/$pkg.git" "/tmp/aur-$pkg"
+          cp "aur/$pkg/PKGBUILD" "/tmp/aur-$pkg/"
+          (cd "aur/$pkg" && su builder -c "makepkg --printsrcinfo") > "/tmp/aur-$pkg/.SRCINFO"
+          cd "/tmp/aur-$pkg"
+          git add PKGBUILD .SRCINFO
+          if git diff --cached --quiet; then
+            echo "$pkg: unchanged"
+          else
+            ver=$(sed -n 's/^\tpkgver = //p;s/^\tpkgrel = /-/p' .SRCINFO | tr -d '\n')
+            git commit -q -m "Update to $ver" -m "From $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$GITHUB_SHA"
+            git push origin HEAD:master
+            echo "$pkg: published $ver"
+          fi
