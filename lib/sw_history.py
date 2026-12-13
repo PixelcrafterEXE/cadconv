@@ -28,7 +28,8 @@ import Sketcher
 
 V = App.Vector
 GEO_TOL = 1e-5          # mm: a constraint must not move geometry more than this
-MATCH_TOL = 1e-4        # relative volume difference for "history == exact"
+DEBUG = bool(os.environ.get("CADCONV_DEBUG"))
+MATCH_TOL = 1e-4        # symmetric difference / exact volume for "history == exact"
 
 
 def log(msg):
@@ -120,6 +121,41 @@ def vol(sh):
         return 0.0
 
 
+_ADDSUB_LOCAL = None
+def addsub_is_local():
+    """Whether PartDesign's AddSubShape is in the feature's own frame (it is in
+    FreeCAD 1.x: the feature Placement is not applied to it). Probed once."""
+    global _ADDSUB_LOCAL
+    if _ADDSUB_LOCAL is None:
+        d = App.newDocument("cadconv_probe")
+        try:
+            b = d.addObject("PartDesign::Body", "Body")
+            sk = b.newObject("Sketcher::SketchObject", "S")
+            sk.MapMode = "Deactivated"
+            sk.Placement = App.Placement(V(100, 0, 0), App.Rotation())
+            sk.addGeometry(Part.Circle(V(0, 0, 0), V(0, 0, 1), 1))
+            pad = b.newObject("PartDesign::Pad", "P")
+            pad.Profile = sk; pad.Length = 1
+            d.recompute()
+            _ADDSUB_LOCAL = pad.AddSubShape.BoundBox.XMin < 50
+        except Exception:
+            _ADDSUB_LOCAL = True
+        finally:
+            App.closeDocument(d.Name)
+    return _ADDSUB_LOCAL
+
+
+def tool_shape(feat):
+    """The material a PartDesign add/sub feature adds or removes, in global coordinates."""
+    sh = feat.AddSubShape
+    if sh.isNull():
+        return sh
+    if addsub_is_local() and not feat.Placement.isIdentity():
+        sh = sh.copy()
+        sh.Placement = feat.Placement.multiply(sh.Placement)
+    return sh
+
+
 # ---------------------------------------------------------------------------
 # the builder
 # ---------------------------------------------------------------------------
@@ -148,6 +184,8 @@ class Builder:
         self.body = None
         self.last_solid = None   # last solid feature (for pattern seeds)
         self.report = []         # (feature, kind, status, note)
+        self.from_exact = set()  # features whose depth was read off the exact solid
+        self.trial_sketches = set()
 
     # -- parameters ---------------------------------------------------------
     def owner_name(self, p):
@@ -352,6 +390,112 @@ class Builder:
         sk.recompute()
         self.sk_stats = (n_ok, n_all, len(self.cons.get(sid, [])))
 
+    # -- profiles cadmpeg does not type (ellipses, parabolas, splines, ...) --------
+    def exact_edges_in_plane(self, pl):
+        """Edges of the exact solid that lie in the plane of placement pl."""
+        n = pl.Rotation.multVec(V(0, 0, 1)); o = pl.Base
+        out = []
+        for so in self.exact:
+            for fc in so.Faces:
+                srf = fc.Surface
+                if srf.__class__.__name__ != "Plane":
+                    continue
+                fn = srf.Axis
+                if fn.cross(n).Length < 1e-7 and abs((srf.Position - o).dot(n)) < 1e-5:
+                    out += fc.Edges
+        if not out and self.exact_c is not None:
+            bb = self.exact_c.BoundBox
+            size = 4 * (bb.DiagonalLength + (bb.Center - o).Length) + 1
+            r = pl.Rotation
+            face = Part.makePlane(size, size, o - r.multVec(V(size / 2, size / 2, 0)), n)
+            try:
+                out = self.exact_c.section(face).Edges
+            except Exception:
+                out = []
+        return out
+
+    @staticmethod
+    def sketch_curve(e):
+        """Sketcher geometry (in the sketch's xy plane, normal +z) for a local edge."""
+        c = e.Curve
+        name = c.__class__.__name__
+        a, b = e.valueAt(e.FirstParameter), e.valueAt(e.LastParameter)
+        m = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
+        flat = lambda q: V(q.x, q.y, 0)
+        a, b, m = flat(a), flat(b), flat(m)
+        if name in ("Line", "LineSegment"):
+            return Part.LineSegment(a, b)
+        if name in ("Circle", "Ellipse"):
+            ctr = flat(c.Center)
+            if name == "Circle":
+                base = Part.Circle(ctr, V(0, 0, 1), c.Radius)
+            else:
+                xa = c.XAxis if c.Axis.z > 0 else c.XAxis
+                d = flat(xa); d.normalize()
+                s1 = ctr + d * c.MajorRadius
+                s2 = ctr + V(-d.y, d.x, 0) * c.MinorRadius
+                base = Part.Ellipse(s1, s2, ctr)
+            if e.isClosed():
+                return base
+            u1, u2, um = base.parameter(a), base.parameter(b), base.parameter(m)
+            tw = 2 * math.pi
+            if (um - u1) % tw > (u2 - u1) % tw:
+                u1, u2 = u2, u1
+            if u2 <= u1:
+                u2 += tw
+            return (Part.ArcOfCircle if name == "Circle" else Part.ArcOfEllipse)(base, u1, u2)
+        bs = c.toBSpline(e.FirstParameter, e.LastParameter) if hasattr(c, "toBSpline") else \
+            e.toNurbs().Edges[0].Curve
+        poles = [flat(q) for q in bs.getPoles()]
+        for i, q in enumerate(poles, 1):
+            bs.setPole(i, q)
+        return bs
+
+    def recover_profile(self, sk):
+        """Add the exact solid's edges in the sketch plane that the sketch lacks
+        (curves cadmpeg leaves untyped). Returns how many were added."""
+        if not self.exact:
+            return 0
+        pl = sk.Placement
+        inv = pl.inverse().toMatrix()
+        have = [g.toShape() for g in sk.Geometry if not isinstance(g, Part.Point)]
+        added = 0
+        for e in self.exact_edges_in_plane(pl):
+            le = e.copy(); le.transformShape(inv)
+            mid = le.valueAt(0.5 * (le.FirstParameter + le.LastParameter))
+            if any(abs(le.valueAt(t).z) > 1e-4 for t in (le.FirstParameter, le.LastParameter)) or abs(mid.z) > 1e-4:
+                continue
+            mid = V(mid.x, mid.y, 0)
+            if any(h.distToShape(Part.Vertex(mid))[0] < 1e-4 for h in have):
+                continue
+            try:
+                g = self.sketch_curve(le)
+                sk.addGeometry(g, False)
+            except Exception:
+                continue
+            have.append(g.toShape())
+            added += 1
+        if added:
+            # tie the new curves' ends to the geometry they touch
+            n = len(sk.Geometry)
+            for i in range(n - added, n):
+                for pos in (1, 2):
+                    try:
+                        p = sk.getPoint(i, pos)
+                    except Exception:
+                        continue
+                    for j in range(n):
+                        if j == i:
+                            continue
+                        for pj in (1, 2):
+                            try:
+                                if (sk.getPoint(j, pj) - p).Length < 1e-5 and (j < i or j > i and pos < pj):
+                                    self.try_constraint(sk, Sketcher.Constraint("Coincident", i, pos, j, pj))
+                            except Exception:
+                                pass
+            sk.recompute()
+        return added
+
     @staticmethod
     def nearest_pos(sk, gi, p):
         best, bpos = 1e-4, None
@@ -532,21 +676,55 @@ class Builder:
     # -- features --------------------------------------------------------------
     def score(self, feat, additive):
         """How well the material feat adds (or removes) agrees with the exact solid."""
+        return self.score2(feat, additive)[0]
+
+    def score2(self, feat, additive):
+        """(share of the feature's material that agrees with the exact solid,
+        volume that agrees): the first is precision, the second breaks ties
+        between readings (a too-short pad is as precise as the right one)."""
         try:
-            sh = feat.AddSubShape
-            if sh.isNull():
-                return -1
+            if "AddSubShape" not in feat.PropertiesList:
+                return self.score_delta(feat)
+            sh = tool_shape(feat)
+            if sh.isNull() or vol(sh) < 1e-9:
+                return -1, 0
+            # only what the feature changes: a pad's tool inside the body so far, or a
+            # pocket's tool in the air, says nothing about the reading
+            bf = feat.BaseFeature
+            base = bf.Shape if bf is not None and not bf.Shape.isNull() and vol(bf.Shape) > 1e-9 else None
+            if base is not None:
+                sh = sh.cut(base) if additive else sh.common(base)
             v = vol(sh)
             if v < 1e-9:
-                return -1
-            inside = vol(sh.common(self.exact_c)) / v
-            return inside if additive else 1 - inside
+                return 0, 0                      # changes nothing
+            inside = vol(sh.common(self.exact_c))
+            return (inside / v, inside) if additive else (1 - inside / v, v - inside)
         except Exception:
-            return -1
+            return -1, 0
+
+    def score_delta(self, feat):
+        """For features without a tool shape (patterns): the share of the material
+        the feature changes (adds or removes) that agrees with the exact solid."""
+        bf = feat.BaseFeature
+        before = bf.Shape if bf is not None and not bf.Shape.isNull() else None
+        after = feat.Shape
+        if after.isNull():
+            return -1, 0
+        if before is None:
+            added, removed = after, None
+        else:
+            added, removed = after.cut(before), before.cut(after)
+        va, vr = vol(added), vol(removed) if removed is not None else 0.0
+        if va + vr < 1e-9:
+            return -1, 0
+        good = (vol(added.common(self.exact_c)) if va > 1e-9 else 0.0) + \
+               (vr - vol(removed.common(self.exact_c)) if vr > 1e-9 else 0.0)
+        return good / (va + vr), good
 
     def choose(self, feat, candidates, additive):
-        """Try each candidate setting; keep the one whose material best matches."""
-        best, bs = None, -2
+        """Try each candidate setting; keep the one whose material best matches
+        (most precise, then most agreeing material)."""
+        best, bk = None, None
         for setter in candidates:
             try:
                 setter(feat)
@@ -554,18 +732,33 @@ class Builder:
                 self.doc.recompute()
                 if not feat.isValid():
                     continue
-                s = self.score(feat, additive)
+                s, good = self.score2(feat, additive)
             except Exception:
                 continue
-            if s > bs:
-                best, bs = setter, s
-            if s > 0.9999:
-                break
+            k = (round(s, 4), good)
+            if DEBUG:
+                log(f"    candidate {feat.Label}: profile {getattr(feat.Profile[0] if isinstance(feat.Profile, tuple) else feat.Profile, 'Label', '?')} "
+                    f"{getattr(feat, 'SideType', '')} {getattr(feat, 'Type', '')}/{getattr(feat, 'Type2', '')} rev={getattr(feat, 'Reversed', '')} -> {k}")
+            if bk is None or k > bk:
+                best, bk = setter, k
         if best is None:
             return -2
         best(feat)
         self.doc.recompute()
-        return bs
+        return bk[0]
+
+    def exact_heights(self, sk, limit=40):
+        """Distances of the exact solid's vertices from the sketch plane: the
+        candidate depths of an end condition the file does not let us read
+        (up to vertex / surface / body). Nearest first."""
+        n = sk.Placement.Rotation.multVec(V(0, 0, 1)); o = sk.Placement.Base
+        hs = set()
+        for so in self.exact:
+            for v in so.Vertexes:
+                h = round(abs((v.Point - o).dot(n)), 6)
+                if h > 1e-6:
+                    hs.add(h)
+        return sorted(hs)[:limit]
 
     def profile_sketch(self, op):
         for t in picks(op.get("profile")):
@@ -573,12 +766,69 @@ class Builder:
                 return self.get_sketch(t["value"])
         raise RuntimeError("profile not decoded")
 
+    def profile_alternatives(self, sk):
+        """Other readings of a profile sketch: cadmpeg binds a feature to its
+        profile-stream sketch and may also decode the sketch from the feature's
+        marker records (sketch#markers:...:N for owner feature ...:N, which is
+        sometimes the timeline's sketch feature); the file does not say which
+        one is right, the exact solid decides."""
+        sid = next((k for k, v in self.sketches.items() if v == sk), None)
+        own = (self.sketch_ir.get(sid) or {}).get("owner") or ""
+        n = own.rsplit(":", 1)[-1]
+        out = []
+        self.trial_sketches = set()
+        for oid, s in self.sketch_ir.items():
+            if oid == sid or "#markers:" not in oid or oid.rsplit(":", 1)[-1] != n:
+                continue
+            ow = self.features.get(s.get("owner"))
+            if ow is not None and ow.get("name") and s.get("owner") != own:
+                continue                     # another named feature's sketch
+            if oid in self.sketches:
+                alt = self.sketches[oid]
+            else:
+                try:
+                    alt = self.get_sketch(oid, sk.Label + " (marker reading)")
+                except Exception:
+                    continue
+                self.trial_sketches.add(alt.Name)
+            if any(not isinstance(g, Part.Point) for g in alt.Geometry):
+                out.append(alt)
+        return out
+
+    def with_profiles(self, feat, sks, cands):
+        """Candidates over several profile sketches; returns (candidates, cleanup):
+        cleanup() removes the sketches the chosen candidate does not use."""
+        if len(sks) == 1:
+            return cands, lambda: None
+        out = []
+        for sk in sks:
+            for c in cands:
+                def s(o, sk=sk, c=c):
+                    o.Profile = sk; c(o)
+                out.append(s)
+
+        def cleanup():
+            used = feat.Profile[0] if isinstance(feat.Profile, tuple) else feat.Profile
+            for sk in sks:
+                if sk != used and sk.Name in self.trial_sketches:
+                    for k, v in list(self.sketches.items()):
+                        if v == sk:
+                            del self.sketches[k]
+                    try:
+                        self.body.removeObject(sk); self.doc.removeObject(sk.Name)
+                    except Exception:
+                        pass
+            if used != sks[0]:
+                self.last_note_extra = "profile from cadmpeg's marker reading of the sketch"
+        return out, cleanup
+
     def f_extrude(self, f, op):
         boolean = op["output"]["boolean"]
         opk = boolean.get("op", {}).get("kind", boolean.get("kind"))
         cut = opk == "cut"
         body = self.target_body("new_body" if opk == "new_body" else "join")
         sk = self.profile_sketch(op)
+        sks = [sk] + self.profile_alternatives(sk)
         feat = body.newObject("PartDesign::Pocket" if cut else "PartDesign::Pad",
                               f["name"].replace("-", "_"))
         feat.Label = f["name"]
@@ -596,10 +846,19 @@ class Builder:
                 def s(o, ref=which["value"]):
                     o.Type = "Length"; self.bind(o, "Length", ref)
                 return [s]
-            if k == "through_all":
+            if k == "through_all" and cut:
                 return [lambda o: setattr(o, "Type", far)]
-            # up to a vertex / face / native end condition: let the solid decide
-            return [lambda o: setattr(o, "Type", far), lambda o: setattr(o, "Type", "UpToFirst")]
+            # a pad through all, up to a vertex / face / native end condition:
+            # the far end of the body, or a depth at one of the exact solid's vertices
+            out = [lambda o: setattr(o, "Type", far)]
+            if k != "through_all":
+                out.append(lambda o: setattr(o, "Type", "UpToFirst"))
+            for h in self.exact_heights(sk):
+                def s(o, h=h):
+                    o.Type = "Length"; o.Length = h
+                    self.from_exact.add(o.Name)
+                out.append(s)
+            return out
 
         ends = end_setters(end)
         cands = []
@@ -609,6 +868,7 @@ class Builder:
                 for e2 in seconds:
                     for r in (rev, not rev):
                         def s(o, e1=e1, e2=e2, r=r):
+                            self.from_exact.discard(o.Name)
                             o.SideType = "Two sides"; e1(o)
                             t = o.Type
                             e2(o); o.Type2 = o.Type;
@@ -625,6 +885,7 @@ class Builder:
             for e1 in ends:
                 for r in (rev, not rev):
                     def s(o, e1=e1, r=r):
+                        self.from_exact.discard(o.Name)
                         o.SideType = "One side"; o.StartType = "Profile plane"; e1(o); o.Reversed = r
                     cands.append(s)
             if op.get("origin") is None:
@@ -638,6 +899,7 @@ class Builder:
                         for r in (rev, not rev):
                             for sg in (1, -1):
                                 def s(o, e1=e1, r=r, sg=sg, pid=p["id"]):
+                                    self.from_exact.discard(o.Name)
                                     o.SideType = "One side"; e1(o); o.Reversed = r
                                     o.StartType = "Offset"
                                     val, expr = self.param({"kind": "parameter", "value": pid})
@@ -645,7 +907,15 @@ class Builder:
                                     if expr:
                                         o.setExpression("StartOffset", expr if sg > 0 else f"-{expr}")
                                 cands.append(s)
+        cands, cleanup = self.with_profiles(feat, sks, cands)
         sc = self.choose(feat, cands, additive=not cut)
+        cleanup()
+        if sc < -1 and self.recover_profile(sk):
+            sc = self.choose(feat, cands, additive=not cut)
+            self.last_note_extra = "profile curves taken from the exact solid"
+        if feat.Name in self.from_exact:
+            self.last_note_extra = ((self.last_note_extra + "; ") if self.last_note_extra else "") + \
+                "end condition not readable, depth taken from the exact solid"
         return feat, sc
 
     def body_has_solid_before(self, feat):
@@ -684,6 +954,7 @@ class Builder:
         cut = opk == "cut"
         body = self.target_body("new_body" if opk == "new_body" else "join")
         sk = self.profile_sketch(op)
+        sks = [sk] + self.profile_alternatives(sk)
         axis = self.axis_reference(sk, op["axis"])
         feat = body.newObject("PartDesign::Groove" if cut else "PartDesign::Revolution",
                               f["name"].replace("-", "_"))
@@ -705,7 +976,13 @@ class Builder:
                     self.bind(o, "Angle2", start["value"], scale="deg")
                 o.Reversed = r
             cands.append(s)
-        return feat, self.choose(feat, cands, additive=not cut)
+        cands, cleanup = self.with_profiles(feat, sks, cands)
+        sc = self.choose(feat, cands, additive=not cut)
+        cleanup()
+        if sc < -1 and self.recover_profile(sk):
+            sc = self.choose(feat, cands, additive=not cut)
+            self.last_note_extra = "profile curves taken from the exact solid"
+        return feat, sc
 
     def f_hole(self, f, op):
         body = self.target_body("join")
@@ -948,6 +1225,7 @@ class Builder:
             if h is None:
                 self.report.append((f["name"], kind, "unsupported", "")); continue
             self.last_note = ""
+            self.last_note_extra = ""
             tx = f"cadconv {f['name']}"
             self.doc.openTransaction(tx) if hasattr(self.doc, "openTransaction") else None
             try:
@@ -957,6 +1235,8 @@ class Builder:
                 if not feat.isValid():
                     raise RuntimeError("feature does not recompute")
                 note = self.last_note or (f"agrees {sc * 100:.2f}% with the exact solid" if sc is not None else "")
+                if self.last_note_extra:
+                    note += f" ({self.last_note_extra})"
                 self.report.append((f["name"], kind, "ok" if sc is None or sc > 0.999 else "approx", note))
                 if kind in ("extrude", "revolve", "hole"):
                     self.last_solid = feat
@@ -984,7 +1264,13 @@ class Builder:
 # entry points
 # ---------------------------------------------------------------------------
 def compare(bodies, exact):
-    """(matches, note): the bodies' solids against the exact solids."""
+    """(matches, note): the bodies' solids against the exact solids.
+
+    The deviation is the symmetric boolean difference (material only in one of
+    them) relative to the exact volume. This does not rely on comparing total
+    volumes, which can be wrong for identical shapes: e.g. cadmpeg writes some
+    exact rational B-spline surfaces with the rational flag on the wrong
+    parameter, which OCC evaluates correctly but integrates inexactly."""
     rec = [s for b in bodies if not b.Shape.isNull() for s in b.Shape.Solids]
     if not exact:
         return False, "no exact geometry to compare with"
@@ -992,11 +1278,15 @@ def compare(bodies, exact):
     vr = sum(vol(s) for s in rec)
     if not rec:
         return False, "history built no solid"
+    R, E = Part.makeCompound(rec), Part.makeCompound(exact)
     try:
-        common = vol(Part.makeCompound(rec).common(Part.makeCompound(exact)))
+        dev = (vol(R.cut(E)) + vol(E.cut(R))) / ve
     except Exception:
-        common = 0.0
-    dev = max(abs(vr - ve), ve - common, vr - common) / ve
+        try:
+            common = vol(R.common(E))
+        except Exception:
+            common = 0.0
+        dev = max(abs(vr - ve), ve - common, vr - common) / ve
     return dev < MATCH_TOL, f"history {vr:.3f} mm³, exact {ve:.3f} mm³, deviation {dev * 100:.4f}%"
 
 
@@ -1033,6 +1323,7 @@ def load_sldprt(path, history=True, verbose=False):
             return geometry_doc(path, name)
     finally:
         shutil.rmtree(tmp, True)
+    addsub_is_local()                 # probe before the real document exists
     doc = App.newDocument("cadconv")
     b = Builder(doc, ir, exact, name)
     b.run()
