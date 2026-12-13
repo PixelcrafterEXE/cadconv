@@ -12,7 +12,9 @@
                 feature history as a PartDesign Body via cadmpeg, checked against the solid)
   Inventor .ipt (incl. 2027+), .iam assemblies (parts must be in the same folder tree)
   and ACIS .sat .sab use the InventorLoader addon.
-  SolidWorks .sldprt/.sldasm need cadmpeg (AUR: cadmpeg-bin).
+  SolidWorks .sldprt/.sldasm need cadmpeg (AUR: cadmpeg-bin). Formats FreeCAD cannot
+  import (CATIA, NX, Creo, Solid Edge, IronCAD, Alibre, Rhino, Fusion 360, eDrawings,
+  ...) are read with cadmpeg as well, also when a FreeCAD import fails.
   Each file is converted in its own FreeCAD process, so a crash only affects that file.
 """
 import argparse, json, os, signal, subprocess, sys
@@ -51,7 +53,7 @@ def run(files, listing=False):
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen", PYTHONUNBUFFERED="1", CADCONV_LIB=os.path.dirname(script),
                CADCONV_ARGS=json.dumps(dict(files=files, fmt=fmt, outdir=outdir,
                                             force=a.force, verbose=a.verbose, list=listing,
-                                            no_history=a.no_history)))
+                                            no_history=a.no_history, timeout=a.timeout)))
     proc = subprocess.Popen(["freecadcmd", script], env=env, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, text=True, errors="replace")
     reported = False

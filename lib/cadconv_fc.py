@@ -28,6 +28,14 @@ def ensure_gui():
         import importerF3D; importerF3D.chooseImportStrategyAcis = importerSAT.chooseImportStrategyAcis
     except Exception: traceback.print_exc()
 
+def file_ext(path):
+    """Lower-case extension; Creo/Pro-E version suffixes (part.prt.5) are skipped."""
+    base = os.path.basename(path).lower()
+    parts = base.split(".")
+    while len(parts) > 2 and parts[-1].isdigit():
+        parts.pop()
+    return parts[-1] if len(parts) > 1 else ""
+
 def modules(kind, ext):
     fn = FreeCAD.getImportType if kind == "in" else FreeCAD.getExportType
     r = fn(ext)
@@ -271,8 +279,93 @@ def load_solidworks(path, ext):
     name = os.path.splitext(os.path.basename(path))[0]
     return sw_history.geometry_doc(path, name)
 
+# ---------------------------------------------------------------------------
+# cadmpeg fallback: formats FreeCAD has no importer for (CATIA, NX/Creo, Solid
+# Edge, IronCAD, Alibre, Rhino, Fusion, eDrawings, PVZ, Onshape, USD, ...) or
+# whose FreeCAD import fails: cadmpeg converts them to STEP, FreeCAD reads that.
+# ---------------------------------------------------------------------------
+_cadmpeg_exts = None
+def cadmpeg_exts():
+    """Extensions cadmpeg reads (from `cadmpeg formats`); empty without cadmpeg."""
+    global _cadmpeg_exts
+    if _cadmpeg_exts is None:
+        _cadmpeg_exts = set()
+        import shutil, subprocess
+        exe = os.environ.get("CADCONV_CADMPEG") or shutil.which("cadmpeg")
+        if exe:
+            try:
+                r = subprocess.run([exe, "formats"], capture_output=True, text=True, timeout=60)
+                for ln in r.stdout.splitlines():
+                    m = re.match(r"\s*(\S+)\s+(yes|no)\s+(yes|no)\s+(.+)", ln)
+                    if m and m.group(2) == "yes" and m.group(1) not in ("cadir", "fcstd"):
+                        _cadmpeg_exts |= {e.strip().lower() for e in m.group(4).split(",")}
+            except Exception:
+                pass
+    return _cadmpeg_exts
+
+def load_cadmpeg(path):
+    import shutil, subprocess
+    exe = os.environ.get("CADCONV_CADMPEG") or shutil.which("cadmpeg")
+    if not exe:
+        raise RuntimeError("cadmpeg not found (AUR: cadmpeg-bin)")
+    tmp = tempfile.mkdtemp(prefix="cadconv_cm_")
+    try:
+        step = os.path.join(tmp, "model.step")
+        src = path
+        if not path.lower().endswith("." + file_ext(path)):     # part.prt.5: give cadmpeg part.prt
+            src = os.path.join(tmp, os.path.basename(path).rsplit("." + file_ext(path), 1)[0] + "." + file_ext(path))
+            os.symlink(os.path.abspath(path), src)
+        r = subprocess.run([exe, "convert", src, "-o", step], capture_output=True, text=True,
+                           errors="replace", timeout=max(60, int(args.get("timeout", 600)) - 30))
+        if r.returncode != 0 or not os.path.isfile(step) or os.path.getsize(step) == 0:
+            msg = (r.stderr or r.stdout).strip().splitlines()
+            raise RuntimeError("cadmpeg: " + (msg[-1] if msg else f"exit {r.returncode}"))
+        import Import
+        doc = FreeCAD.newDocument("cadconv")
+        Import.insert(step, doc.Name)
+        doc.recompute()
+        if not has_geometry(doc):
+            raise RuntimeError("cadmpeg: no geometry in the converted model")
+        return doc
+    finally:
+        shutil.rmtree(tmp, True)
+
+def has_geometry(doc):
+    for o in doc.Objects:
+        try:
+            if hasattr(o, "Mesh") and o.Mesh.CountPoints > 0:
+                return True
+            if hasattr(o, "Shape") and not o.Shape.isNull() and (o.Shape.Faces or o.Shape.Edges):
+                return True
+        except Exception:
+            pass
+    return False
+
+def close_all():
+    for d in list(FreeCAD.listDocuments()): FreeCAD.closeDocument(d)
+
 def load(path):
-    ext = os.path.splitext(path)[1][1:].lower()
+    """Load path into a document; the native route first, cadmpeg as fallback."""
+    ext = file_ext(path)
+    try:
+        doc = load_native(path)
+        if not has_geometry(doc):
+            raise RuntimeError("imported no geometry")
+        return doc
+    except Exception as e:
+        if ext in ("sldprt", "sldasm", "fcstd") or ext not in cadmpeg_exts():
+            raise
+        close_all()
+        if not str(e).startswith("no FreeCAD importer"):
+            print(f"cadconv: note: FreeCAD import failed ({e}), trying cadmpeg", flush=True)
+            if args.get("verbose"): traceback.print_exc()
+        try:
+            return load_cadmpeg(path)
+        except Exception as e2:
+            raise RuntimeError(f"{e}; {e2}") from None
+
+def load_native(path):
+    ext = file_ext(path)
     if ext in ("sldprt", "sldasm"):
         return load_solidworks(path, ext)
     if ext == "fcstd":
@@ -314,20 +407,79 @@ def roots(doc):
     if not objs: objs = [o for o in doc.Objects if geo(o)]
     return objs
 
-def save(doc, out):
-    ext = os.path.splitext(out)[1][1:].lower()
-    if ext == "fcstd":
-        doc.saveAs(out); return
-    mods = modules("out", ext)
-    if not mods: raise RuntimeError(f"no FreeCAD exporter for .{ext}")
+BREP_TARGETS = {"step", "stp", "stpz", "iges", "igs", "brep", "brp"}
+
+def mesh_to_shape(o):
+    """A Part shape from a mesh object's triangles (a solid if they close)."""
+    import Part
+    sh = Part.Shape()
+    sh.makeShapeFromMesh(o.Mesh.Topology, 0.05)
+    try:
+        shell = Part.Shell(sh.Faces)
+        if shell.isClosed():
+            so = Part.Solid(shell)
+            if so.Volume < 0: so.reverse()
+            return so
+        return shell
+    except Exception:
+        return sh
+
+def export_objects(doc, ext):
     objs = roots(doc)
     if not objs: raise RuntimeError("no geometry found after import")
-    last = None
-    for mname in mods:
+    if ext in BREP_TARGETS:
+        conv = []
+        for o in objs:
+            if hasattr(o, "Mesh") and not hasattr(o, "Shape"):
+                f = doc.addObject("Part::Feature", o.Name + "_shape")
+                f.Label = o.Label; f.Shape = mesh_to_shape(o)
+                conv.append(f)
+            else:
+                conv.append(o)
+        objs = conv
+    nonempty = False
+    for o in objs:
         try:
-            __import__(mname).export(objs, out); return
-        except Exception as e: last = e
-    raise RuntimeError(str(last))
+            if hasattr(o, "Shape") and not o.Shape.isNull() and (o.Shape.Faces or o.Shape.Edges):
+                nonempty = True
+            elif hasattr(o, "Mesh") and o.Mesh.CountFacets > 0:
+                nonempty = True
+        except Exception:
+            pass
+    if not nonempty:
+        raise RuntimeError("the imported model has no geometry to write")
+    return objs
+
+def save(doc, out):
+    """Write doc to out via a temporary file next to it: a failed export never
+    leaves an empty or partial file (nor removes an existing one)."""
+    ext = os.path.splitext(out)[1][1:].lower()
+    stem, dot_ext = os.path.splitext(out)
+    tmp = f"{stem}.cadconv-tmp-{os.getpid()}{dot_ext}"
+    try:
+        if ext == "fcstd":
+            if not has_geometry(doc): raise RuntimeError("the imported model has no geometry to write")
+            doc.saveAs(tmp)
+        else:
+            mods = modules("out", ext)
+            if not mods: raise RuntimeError(f"no FreeCAD exporter for .{ext}")
+            objs = export_objects(doc, ext)
+            last = None
+            for mname in mods:
+                try:
+                    __import__(mname).export(objs, tmp)
+                    if os.path.isfile(tmp) and os.path.getsize(tmp) > 0: break
+                    last = RuntimeError(f"{mname} wrote nothing")
+                except Exception as e: last = e
+            else:
+                raise RuntimeError(str(last))
+        if not os.path.isfile(tmp) or os.path.getsize(tmp) == 0:
+            raise RuntimeError("export wrote an empty file")
+        os.replace(tmp, out)
+    finally:
+        if os.path.exists(tmp):
+            try: os.remove(tmp)
+            except OSError: pass
 
 if args.get("list"):
     for k, fn in (("Import", FreeCAD.getImportType), ("Export", FreeCAD.getExportType)):
@@ -337,7 +489,9 @@ if args.get("list"):
 
 fails = 0
 for src in args["files"]:
-    stem, sext = os.path.splitext(os.path.basename(src))
+    base = os.path.basename(src)
+    sext = "." + file_ext(src)
+    stem = base[:base.lower().rindex(sext)] if sext.lower() in base.lower() else os.path.splitext(base)[0]
     # an assembly and its main part often share a name: don't let them overwrite each other
     if sext.lower() == ".iam" and any(os.path.exists(os.path.join(os.path.dirname(src), stem + e))
                                       for e in (".ipt", ".IPT")):
@@ -360,6 +514,6 @@ for src in args["files"]:
         fails += 1
         print(f"cadconv: FAIL {src}: {e}", flush=True)
         if args["verbose"]: traceback.print_exc()
-    for d in list(FreeCAD.listDocuments()): FreeCAD.closeDocument(d)
+    close_all()
 sys.stdout.flush()
 os._exit(1 if fails else 0)

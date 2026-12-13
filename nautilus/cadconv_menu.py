@@ -13,10 +13,16 @@ import threading
 
 from gi.repository import GObject, Nautilus
 
-# what cadconv reads (FreeCAD importers, InventorLoader, cadmpeg)
+# what cadconv reads: FreeCAD importers, InventorLoader (Inventor, ACIS), and
+# cadmpeg (SolidWorks; and as fallback CATIA, NX/Creo, Solid Edge, IronCAD,
+# Alibre, Rhino, Fusion 360, eDrawings, PVZ, USD)
 INPUTS = {
     "step", "stp", "stpz", "iges", "igs", "brep", "brp", "stl", "obj", "3mf", "ply", "off",
-    "fcstd", "ipt", "iam", "sat", "sab", "sldprt", "sldasm", "glb", "gltf", "dae",
+    "fcstd", "glb", "gltf", "dae",
+    "ipt", "iam", "sat", "sab", "smt", "smb",
+    "sldprt", "sldasm", "eprt", "easm",
+    "catpart", "prt", "par", "psm", "asm", "ics", "ad_prt", "ad_asm", "3dm", "f3d", "f3z", "pvz",
+    "usd", "usda", "usdc", "usdz",
 }
 SOLID_ONLY = {"stl", "obj", "3mf", "ply", "off", "glb", "gltf", "dae"}   # meshes: no B-rep to write
 TARGETS = [  # (extension, label)
@@ -37,7 +43,11 @@ def _path(f):
 
 
 def _ext(p):
-    return os.path.splitext(p)[1][1:].lower()
+    """Lower-case extension; Creo version suffixes (part.prt.5) are skipped."""
+    parts = os.path.basename(p).lower().split(".")
+    while len(parts) > 2 and parts[-1].isdigit():
+        parts.pop()
+    return parts[-1] if len(parts) > 1 else ""
 
 
 def _notify(title, body, icon="document-save"):
