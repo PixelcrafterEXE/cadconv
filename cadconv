@@ -17,7 +17,7 @@
   ...) are read with cadmpeg as well, also when a FreeCAD import fails.
   Each file is converted in its own FreeCAD process, so a crash only affects that file.
 """
-import argparse, json, os, signal, subprocess, sys
+import argparse, json, os, signal, subprocess, sys, threading
 __version__ = "0.1.0"
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # cadconv --list | head
 
@@ -55,7 +55,14 @@ def run(files, listing=False):
                                             force=a.force, verbose=a.verbose, list=listing,
                                             no_history=a.no_history, timeout=a.timeout)))
     proc = subprocess.Popen(["freecadcmd", script], env=env, stdout=subprocess.PIPE,
-                            stderr=subprocess.STDOUT, text=True, errors="replace")
+                            stderr=subprocess.STDOUT, text=True, errors="replace",
+                            start_new_session=True)
+    timed_out = threading.Event()
+    def kill():                       # the whole group: FreeCAD may have started cadmpeg
+        timed_out.set()
+        try: os.killpg(proc.pid, signal.SIGKILL)
+        except OSError: pass
+    timer = threading.Timer(a.timeout, kill); timer.daemon = True; timer.start()
     reported = False
     try:
         for line in proc.stdout:
@@ -64,9 +71,13 @@ def run(files, listing=False):
             if line.startswith("cadconv: SKIP"): reported = "skip"
             if a.verbose or line.startswith(("cadconv:", "==")) or (listing and line.startswith("  ")):
                 print(line, flush=True)
-        rc = proc.wait(timeout=a.timeout)
-    except subprocess.TimeoutExpired:
-        proc.kill(); return "timeout", reported
+        rc = proc.wait()
+    except BaseException:
+        kill(); raise
+    finally:
+        timer.cancel()
+    if timed_out.is_set():
+        return "timeout", reported
     return rc, reported
 
 if a.list:

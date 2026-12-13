@@ -303,6 +303,10 @@ def cadmpeg_exts():
                 pass
     return _cadmpeg_exts
 
+def cadmpeg_available():
+    import shutil
+    return bool(os.environ.get("CADCONV_CADMPEG") or shutil.which("cadmpeg"))
+
 def load_cadmpeg(path):
     import shutil, subprocess
     exe = os.environ.get("CADCONV_CADMPEG") or shutil.which("cadmpeg")
@@ -353,7 +357,8 @@ def load(path):
             raise RuntimeError("imported no geometry")
         return doc
     except Exception as e:
-        if ext in ("sldprt", "sldasm", "fcstd") or ext not in cadmpeg_exts():
+        # cadmpeg detects formats by content, also some it does not list
+        if ext in ("sldprt", "sldasm", "fcstd") or not cadmpeg_available():
             raise
         close_all()
         if not str(e).startswith("no FreeCAD importer"):
@@ -362,6 +367,8 @@ def load(path):
         try:
             return load_cadmpeg(path)
         except Exception as e2:
+            if ext not in cadmpeg_exts() and "unrecognized format" in str(e2):
+                raise RuntimeError(f"{e}; cadmpeg does not read .{ext} either") from None
             raise RuntimeError(f"{e}; {e2}") from None
 
 def load_native(path):
@@ -508,6 +515,9 @@ for src in args["files"]:
                  [o.Shape for o in doc.Objects if o.isDerivedFrom("Part::Feature")]
             sh = [x for o in doc.Objects if o.TypeId == "App::Part" for x in [g.Shape for g in o.Group if g.isDerivedFrom("Part::Feature")]] or sh
             info = f"  [{sum(len(s.Solids) for s in sh)} solid(s), vol {sum(s.Volume for s in sh):.1f} mm³]"
+            tri = sum(o.Mesh.CountFacets for o in doc.Objects if o.isDerivedFrom("Mesh::Feature"))
+            if tri and not any(s.Solids for s in sh):
+                info = f"  [mesh, {tri} triangles]"
         except Exception: pass
         print(f"cadconv: OK   {src} -> {out}{info}", flush=True)
     except Exception as e:
