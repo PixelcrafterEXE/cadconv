@@ -20,7 +20,7 @@
 # kept. At the end the rebuilt bodies are compared with the exact ones: if
 # they agree the history is the result; otherwise the exact solid is added
 # as the visible result and the history is kept beside it, hidden.
-import json, math, os, re, shutil, subprocess, tempfile
+import json, math, os, re, shutil, subprocess, tempfile, time
 
 import FreeCAD as App
 import Part
@@ -29,6 +29,7 @@ import Sketcher
 V = App.Vector
 GEO_TOL = 1e-5          # mm: a constraint must not move geometry more than this
 DEBUG = bool(os.environ.get("CADCONV_DEBUG"))
+DRESS_BUDGET = 120      # s: edge search per fillet/chamfer set
 MATCH_TOL = 1e-4        # symmetric difference / exact volume for "history == exact"
 
 
@@ -166,6 +167,9 @@ class Builder:
         self.design = d
         self.exact = exact                                   # list of solids
         self.exact_c = Part.makeCompound(exact) if exact else None
+        # boundary of the exact solid: distToShape against a solid is 0 inside it
+        self.exact_faces = Part.makeCompound([fc for so in exact for fc in so.Faces]) if exact else None
+        self.exact_edges = Part.makeCompound([e for so in exact for e in so.Edges]) if exact else None
         self.features = {f["id"]: f for f in d["features"]}
         self.params = {p["id"]: p for p in d["parameters"]}
         self.sketch_ir = {s["id"]: s for s in d["sketches"]}
@@ -721,7 +725,7 @@ class Builder:
                (vr - vol(removed.common(self.exact_c)) if vr > 1e-9 else 0.0)
         return good / (va + vr), good
 
-    def choose(self, feat, candidates, additive):
+    def choose(self, feat, candidates, additive, delta=False):
         """Try each candidate setting; keep the one whose material best matches
         (most precise, then most agreeing material)."""
         best, bk = None, None
@@ -732,7 +736,7 @@ class Builder:
                 self.doc.recompute()
                 if not feat.isValid():
                     continue
-                s, good = self.score2(feat, additive)
+                s, good = self.score_delta(feat) if delta else self.score2(feat, additive)
             except Exception:
                 continue
             k = (round(s, 4), good)
@@ -823,8 +827,7 @@ class Builder:
         return out, cleanup
 
     def f_extrude(self, f, op):
-        boolean = op["output"]["boolean"]
-        opk = boolean.get("op", {}).get("kind", boolean.get("kind"))
+        opk = self.boolean_kind(f, op)
         cut = opk == "cut"
         body = self.target_body("new_body" if opk == "new_body" else "join")
         sk = self.profile_sketch(op)
@@ -918,6 +921,16 @@ class Builder:
                 "end condition not readable, depth taken from the exact solid"
         return feat, sc
 
+    @staticmethod
+    def boolean_kind(f, op):
+        """join / cut / new_body; cadmpeg leaves it out for some features: then by name."""
+        boolean = (op.get("output") or {}).get("boolean")
+        if isinstance(boolean, dict):
+            k = boolean.get("op", {}).get("kind", boolean.get("kind"))
+            if k:
+                return k
+        return "cut" if re.match(r"(?i)cut", f.get("name", "")) else "join"
+
     def body_has_solid_before(self, feat):
         b = feat.getParentGeoFeatureGroup()
         bf = feat.BaseFeature
@@ -949,8 +962,7 @@ class Builder:
         return ln
 
     def f_revolve(self, f, op):
-        boolean = op["output"]["boolean"]
-        opk = boolean.get("op", {}).get("kind", boolean.get("kind"))
+        opk = self.boolean_kind(f, op)
         cut = opk == "cut"
         body = self.target_body("new_body" if opk == "new_body" else "join")
         sk = self.profile_sketch(op)
@@ -987,29 +999,100 @@ class Builder:
     def f_hole(self, f, op):
         body = self.target_body("join")
         pos = op.get("positions", {}).get("value", {})
-        sk = None
+        sks = []
         for t in picks(pos.get("points")):
             if t.get("kind") == "sketch":
-                sk = self.get_sketch(t["value"])
-        if sk is None:
-            raise RuntimeError("hole positions are not in a planar sketch")
+                sks = [self.planar_hole_sketch(t["value"])]
+                break
+        if not sks:
+            p3 = [self.spatial_point(t["value"]) for t in picks(pos.get("points"))
+                  if t.get("kind") == "spatial_sketch_entity"]
+            p3 = [p for p in p3 if p is not None]
+            if not p3:
+                raise RuntimeError("hole positions not decoded")
+            dia, _ = self.param(op.get("shape", {}).get("diameter"))
+            sks = self.spatial_hole_sketches(p3, dia, f["name"])
+        made, scores = [], []
+        for k, sk in enumerate(sks):
+            feat = self.make_hole(body, f, op, sk, "" if len(sks) == 1 else f" ({k + 1})")
+            scores.append(self.choose(feat, [lambda o: setattr(o, "Reversed", False),
+                                             lambda o: setattr(o, "Reversed", True)], additive=False))
+            made.append(feat)
+        if len(sks) > 1:
+            self.last_note = f"{len(sks)} Hole features (positions on {len(sks)} planes); " \
+                             f"agree {min(scores) * 100:.2f}% or better with the exact solid"
+        return made[-1], min(scores)
+
+    def planar_hole_sketch(self, sid):
+        sk = self.get_sketch(sid)
         # the hole sketch's points must be geometry for Hole to use them
-        geo, pts, P, ents = self.sk_maps[t["value"]]
+        geo, pts, P, ents = self.sk_maps[sid]
         have = {(round(sk.getPoint(i, 3).x, 6), round(sk.getPoint(i, 3).y, 6))
-                for i, g in enumerate(sk.Geometry) if isinstance(g, (Part.Circle, Part.Point))
-                if not isinstance(g, Part.Point) or True}
+                for i, g in enumerate(sk.Geometry) if isinstance(g, (Part.Circle, Part.Point))}
         for eid, refs in pts.items():
-            e = ents[eid]
             if refs:
                 continue
-            q = P(e["definition"]["value"]["value"])
+            q = P(ents[eid]["definition"]["value"]["value"])
             if (round(q.x, 6), round(q.y, 6)) not in have:
                 pts[eid] = [(sk.addGeometry(Part.Point(q), False), 1)]
-        # SolidWorks' sketch point at the sketch origin is no hole position
         sk.recompute()
+        return sk
+
+    def spatial_point(self, eid):
+        for e in self.design.get("spatial_sketch_entities", []):
+            if e["id"] == eid:
+                v = e.get("definition", {}).get("value", {})
+                if v.get("kind") == "point":
+                    return vec(v["value"])
+        return None
+
+    def spatial_hole_sketches(self, pts, dia, name):
+        """Planar sketches for hole positions given as 3D points (Hole Wizard on a
+        3D sketch): each point's axis is the exact solid's cylinder through it;
+        points are grouped by plane, one sketch per plane."""
+        cyl = []
+        for so in self.exact:
+            for fc in so.Faces:
+                if fc.Surface.__class__.__name__ == "Cylinder":
+                    c = fc.Surface
+                    cyl.append((c.Center, c.Axis, c.Radius))
+        groups = []                      # [(origin, normal, [points])]
+        for p in pts:
+            best = None
+            for c, a, r in cyl:
+                d = (p - c) - a * (p - c).dot(a)
+                if d.Length < 1e-3:
+                    k = abs(r - dia / 2) if dia else 0
+                    if best is None or k < best[0]:
+                        best = (k, a)
+            if best is None:
+                continue
+            n = V(best[1]); n.normalize()
+            for g in groups:
+                if (g[1].cross(n)).Length < 1e-6 and abs((p - g[0]).dot(g[1])) < 1e-4:
+                    g[2].append(p); break
+            else:
+                groups.append((p, n, [p]))
+        if not groups:
+            raise RuntimeError("hole positions are 3D points with no matching hole in the exact solid")
+        out = []
+        for o, n, ps in groups:
+            sk = self.body.newObject("Sketcher::SketchObject", "Sketch")
+            sk.Label = f"{name} positions"
+            sk.MapMode = "Deactivated"
+            sk.Placement = App.Placement(o, App.Rotation(V(0, 0, 1), n))
+            inv = sk.Placement.inverse()
+            for p in ps:
+                q = inv.multVec(p)
+                sk.addGeometry(Part.Point(V(q.x, q.y, 0)), False)
+            sk.recompute()
+            out.append(sk)
+        return out
+
+    def make_hole(self, body, f, op, sk, suffix):
         shape = op.get("shape", {})
-        feat = body.newObject("PartDesign::Hole", f["name"].replace("-", "_")[:40] or "Hole")
-        feat.Label = f["name"]
+        feat = body.newObject("PartDesign::Hole", (f["name"].replace("-", "_")[:40] or "Hole"))
+        feat.Label = f["name"] + suffix
         feat.Profile = sk
         feat.ThreadType = "None"
         self.bind(feat, "Diameter", shape.get("diameter"))
@@ -1032,135 +1115,183 @@ class Builder:
             self.bind(feat, "Depth", ext.get("value"))
         bot = shape.get("bottom", {})
         feat.DrillPoint = "Angled" if bot.get("kind") in ("cone", "angled", "drill_point") else "Flat"
-        cands = [lambda o: setattr(o, "Reversed", False), lambda o: setattr(o, "Reversed", True)]
-        return feat, self.choose(feat, cands, additive=False)
+        return feat
 
     # fillet / chamfer: edges by agreement with the exact solid ------------------
+    def dress_size(self, st, chamfer):
+        """(kind, first ref, second ref): fillet radius, chamfer equal distance,
+        distance and angle, or two distances."""
+        for sec in (st.get("section", {}).get("size"), st.get("size")):
+            if not isinstance(sec, dict):
+                continue
+            k, v = sec.get("kind"), sec.get("value")
+            if k in ("radius", "distance", "equal_distance", "constant") and isinstance(v, dict):
+                return "equal", v, None
+            if k == "distance_angle" and isinstance(v, dict):
+                return "angle", v.get("distance"), v.get("angle")
+            if k in ("distances", "two_distances", "distance_distance") and isinstance(v, dict):
+                a, b = [x for x in v.values() if isinstance(x, dict)][:2]
+                return "two", a, b
+        for k in ("radius", "distance", "size"):
+            if isinstance(st.get(k), dict) and st[k].get("kind") in ("parameter", "literal", "number"):
+                return "equal", st[k], None
+        return None, None, None
+
     def f_dress(self, f, op, chamfer=False):
         body = self.target_body("join")
         base = body.Tip
         if base is None or base.Shape.isNull():
             raise RuntimeError("nothing to fillet")
-        shape = base.Shape
-        made = []
+        what = "chamfer" if chamfer else "fillet"
+        made, notes = [], []
         for st in op.get("sets", []):
-            sec = st.get("section", {}).get("size", {})
-            ref = sec.get("value") if sec.get("kind") in ("radius", "distance", "equal_distance") else None
-            if ref is None:
-                for k in ("distance", "radius", "size"):
-                    if isinstance(st.get(k), dict):
-                        ref = st[k]
-            val, expr = self.param(ref)
-            if not val:
+            kind, r1, r2 = self.dress_size(st, chamfer)
+            v1, _ = self.param(r1)
+            v2, _ = self.param(r2) if r2 is not None else (None, None)
+            if not v1 or (kind in ("angle", "two") and not v2):
                 raise RuntimeError("size not decoded")
+            if kind == "angle":
+                sizes = (v1, v1 * math.tan(v2))
+            elif kind == "two":
+                sizes = (v1, v2)
+            else:
+                sizes = (v1, v1)
             n_picks = len(picks(st.get("edges")))
-            edges = self.find_dressed_edges(shape, val, chamfer)
+            shape = (body.Tip if made else base).Shape
+            edges = self.find_dressed_edges(shape, sizes, chamfer)
             if not edges:
-                raise RuntimeError(f"no edge of the model takes a {'chamfer' if chamfer else 'fillet'} "
-                                   f"of {val:g} mm that the exact solid has")
+                raise RuntimeError(f"no edge of the model takes a {what} of {v1:g} mm that the exact solid has")
             feat = body.newObject("PartDesign::Chamfer" if chamfer else "PartDesign::Fillet",
                                   f["name"].replace("-", "_"))
             feat.Label = f["name"] if len(op["sets"]) == 1 else f"{f['name']} ({len(made) + 1})"
             feat.Base = (body.Tip if made else base, [f"Edge{i}" for i in edges])
             if chamfer:
-                feat.ChamferType = "Equal distance"
-                self.bind(feat, "Size", ref)
+                if kind == "angle":
+                    feat.ChamferType = "Distance and Angle"
+                    self.bind(feat, "Size", r1); self.bind(feat, "Angle", r2, scale="deg")
+                elif kind == "two":
+                    feat.ChamferType = "Two distances"
+                    self.bind(feat, "Size", r1); self.bind(feat, "Size2", r2)
+                else:
+                    feat.ChamferType = "Equal distance"
+                    self.bind(feat, "Size", r1)
+                if kind != "equal":
+                    self.choose(feat, [lambda o: setattr(o, "FlipDirection", False),
+                                       lambda o: setattr(o, "FlipDirection", True)], False, delta=True)
             else:
-                self.bind(feat, "Radius", ref)
+                self.bind(feat, "Radius", r1)
             self.doc.recompute()
             if not feat.isValid():
-                raise RuntimeError(f"FreeCAD could not {'chamfer' if chamfer else 'fillet'} "
-                                   f"the {len(edges)} edges")
+                raise RuntimeError(f"FreeCAD could not {what} the {len(edges)} edges")
             made.append(feat)
-            shape = feat.Shape
-            note = f"{len(edges)} edges (SolidWorks: {n_picks} picks)"
-            self.last_note = note
-        return made[-1], 1.0
+            notes.append(f"{len(edges)} edges (SolidWorks: {n_picks} picks)")
+        if not made:
+            raise RuntimeError(f"no {what} sets decoded")
+        self.last_note = "; ".join(notes)
+        sc, _ = self.score_delta_from(made[-1], base)
+        return made[-1], sc
 
-    def find_dressed_edges(self, shape, size, chamfer):
-        """Edges of shape that, dressed with size, give a face lying on the exact solid."""
-        ex = self.exact_c
+    def score_delta_from(self, feat, base):
+        """score_delta of feat relative to an earlier feature base."""
+        try:
+            before, after = base.Shape, feat.Shape
+            added, removed = after.cut(before), before.cut(after)
+            va, vr = vol(added), vol(removed)
+            if va + vr < 1e-9:
+                return 0, 0
+            good = (vol(added.common(self.exact_c)) if va > 1e-9 else 0.0) + \
+                   (vr - vol(removed.common(self.exact_c)) if vr > 1e-9 else 0.0)
+            return good / (va + vr), good
+        except Exception:
+            return -1, 0
+
+    def find_dressed_edges(self, shape, sizes, chamfer):
+        """Edges of shape that are not in the exact solid and that, dressed with
+        sizes, give new faces lying on the exact solid's boundary."""
+        exf, exe = self.exact_faces, self.exact_edges
+        if exf is None:
+            return []
+        on = lambda p, tgt, tol: tgt.distToShape(Part.Vertex(p))[0] < tol
         out = []
+        reach = 3 * max(sizes)                # a rounded-off edge lies this close to the result
+        t0 = time.monotonic()
         for i, e in enumerate(shape.Edges, 1):
+            if time.monotonic() - t0 > DRESS_BUDGET:
+                log(f"  edge search stopped after {DRESS_BUDGET} s ({i - 1}/{len(shape.Edges)} edges)")
+                break
             try:
-                mid = e.valueAt(0.5 * (e.FirstParameter + e.LastParameter))
-                if ex.distToShape(Part.Vertex(mid))[0] < 1e-4:
+                pts = [e.valueAt(e.FirstParameter + (e.LastParameter - e.FirstParameter) * t)
+                       for t in (0.25, 0.5, 0.75)]
+                d = exf.distToShape(Part.Vertex(pts[1]))[0]
+                if d > reach:
+                    continue                  # far from the final part's boundary
+                if d < 1e-4 and all(on(p, exe, 1e-4) for p in pts):
                     continue                  # still a sharp edge in the final part
-                if chamfer:
-                    tried = shape.makeChamfer(size, [e])
-                else:
-                    tried = shape.makeFillet(size, [e])
-                new = [fc for fc in tried.Faces
-                       if not any(fc.isSame(g) for g in shape.Faces)
-                       and fc.Surface.__class__.__name__ in (("Plane",) if chamfer else
-                                                             ("Cylinder", "Toroid", "Sphere", "BSplineSurface",
-                                                              "SurfaceOfRevolution"))]
                 ok = False
-                for fc in new:
-                    u0, u1, v0, v1 = fc.ParameterRange
-                    c = fc.valueAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
-                    if ex.distToShape(Part.Vertex(c))[0] < 1e-3:
-                        ok = True
+                for d1, d2 in ({sizes, sizes[::-1]} if chamfer else {sizes}):
+                    tried = shape.makeChamfer(d1, d2, [e]) if chamfer else shape.makeFillet(d1, [e])
+                    new = [fc for fc in tried.Faces
+                           if not any(fc.isSame(g) for g in shape.Faces)
+                           and fc.Surface.__class__.__name__ in (("Plane", "Cone", "BSplineSurface") if chamfer else
+                                                                 ("Cylinder", "Toroid", "Sphere", "BSplineSurface",
+                                                                  "SurfaceOfRevolution", "Cone"))]
+                    if not new:
+                        continue
+                    good = True
+                    for fc in new:
+                        u0, u1, v0, v1 = fc.ParameterRange
+                        c = fc.valueAt(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+                        if not on(c, exf, 1e-3):
+                            good = False; break
+                    if good:
+                        ok = True; break
                 if ok:
                     out.append(i)
             except Exception:
                 continue
         return out
 
-    # patterns: seed = the solid feature before, verified by agreement -----------
+    # patterns: seeds and direction verified by agreement -------------------------
+    def seed_sets(self):
+        """Candidate seed lists: the last solid feature, then the last 2, 3, ...
+        (SolidWorks' seed list is not always decoded)."""
+        sol = [o for o in self.body.Group if o.isDerivedFrom("PartDesign::FeatureAddSub")]
+        return [sol[-k:] for k in range(1, min(len(sol), 6) + 1)]
+
+    def datum_plane(self, origin, normal, label):
+        pl = self.body.newObject("PartDesign::Plane", "DatumPlane")
+        pl.Label = label
+        pl.MapMode = "Deactivated"
+        pl.Placement = App.Placement(origin, App.Rotation(V(0, 0, 1), normal))
+        pl.Visibility = False
+        return pl
+
     def f_pattern(self, f, op):
         body = self.target_body("join")
         lay = op.get("layout", {})
-        seed = self.last_solid
-        if seed is None:
+        if self.last_solid is None or not self.seed_sets():
             raise RuntimeError("pattern seed not known")
-        if lay.get("kind") == "linear":
-            v = lay["value"]
+        k = lay.get("kind")
+        v = lay.get("value", {})
+        if k == "linear":
             feat = body.newObject("PartDesign::LinearPattern", f["name"].replace("-", "_"))
-            feat.Label = f["name"]
-            feat.Originals = [seed]
             first = v["first"]
             d = first["direction"].get("resolved")
             if not d:
                 raise RuntimeError("pattern direction not resolved")
             feat.Direction = (self.datum_line(V(0, 0, 0), vec(d), f"{f['name']} direction"), [""])
-            sp = first["run"]["spacing"]
-            if sp.get("kind") != "pitch":
-                raise RuntimeError(f"pattern spacing {sp.get('kind')} not supported")
-            cnt, cexpr = self.param(sp["value"]["count"])
-            pitch, pexpr = self.param(sp["value"]["pitch"])
-            props = feat.PropertiesList
-            if "Mode" in props and "Offset" in props:
-                feat.Mode = "Spacing" if "Spacing" in feat.getEnumerationsOfProperty("Mode") else feat.Mode
-                feat.Offset = pitch
-                if pexpr: feat.setExpression("Offset", pexpr)
-            else:
-                feat.Length = pitch * (cnt - 1)
-                if pexpr and cexpr: feat.setExpression("Length", f"{pexpr} * ({cexpr} - 1)")
-            feat.Occurrences = int(cnt)
-            if cexpr: feat.setExpression("Occurrences", cexpr)
-            if "second" in v and v["second"]:
+            self.pattern_run(feat, first["run"], "")
+            if v.get("second"):
                 sec = v["second"]
                 d2 = sec["direction"].get("resolved")
-                sp2 = sec["run"]["spacing"]["value"]
-                c2, c2e = self.param(sp2["count"]); p2, p2e = self.param(sp2["pitch"])
-                if "Direction2" in props:
-                    feat.Direction2 = (self.datum_line(V(0, 0, 0), vec(d2), f"{f['name']} direction 2"), [""])
-                    if "Offset2" in props and "Mode2" in props:
-                        feat.Mode2 = "Spacing"; feat.Offset2 = p2
-                        if p2e: feat.setExpression("Offset2", p2e)
-                    else:
-                        feat.Length2 = p2 * (c2 - 1)
-                        if p2e and c2e: feat.setExpression("Length2", f"{p2e} * ({c2e} - 1)")
-                    feat.Occurrences2 = int(c2)
-                    if c2e: feat.setExpression("Occurrences2", c2e)
-                else:
+                if "Direction2" not in feat.PropertiesList or not d2:
                     raise RuntimeError("two-direction linear patterns need FreeCAD with Direction2")
-        elif lay.get("kind") in ("circular", "polar"):
-            v = lay["value"]
+                feat.Direction2 = (self.datum_line(V(0, 0, 0), vec(d2), f"{f['name']} direction 2"), [""])
+                self.pattern_run(feat, sec["run"], "2")
+            flips = [("Reversed", (False, True))] + ([("Reversed2", (False, True))]
+                                                     if v.get("second") and "Reversed2" in feat.PropertiesList else [])
+        elif k in ("circular", "polar"):
             feat = body.newObject("PartDesign::PolarPattern", f["name"].replace("-", "_"))
-            feat.Label = f["name"]
-            feat.Originals = [seed]
             ax = v.get("axis", {}).get("resolved")
             if not ax:
                 raise RuntimeError("pattern axis not resolved")
@@ -1174,18 +1305,59 @@ class Builder:
             feat.Occurrences = int(cnt)
             if cexpr: feat.setExpression("Occurrences", cexpr)
             if sp.get("kind") == "pitch":
-                feat.Angle = math.degrees(ang) * cnt if math.degrees(ang) * cnt <= 360 else 360
+                feat.Angle = min(math.degrees(ang) * cnt, 360)
                 if aexpr: feat.setExpression("Angle", f"{aexpr} * {cexpr or cnt}")
             else:
                 feat.Angle = math.degrees(ang)
                 if aexpr: feat.setExpression("Angle", aexpr)
+            flips = [("Reversed", (False, True))]
+        elif k == "mirror":
+            plane = v.get("plane", {}).get("resolved")
+            if not plane:
+                raise RuntimeError("mirror plane not resolved")
+            feat = body.newObject("PartDesign::Mirrored", f["name"].replace("-", "_"))
+            feat.MirrorPlane = (self.datum_plane(vec(plane["origin"]), vec(plane["normal"]),
+                                                 f"{f['name']} plane"), [""])
+            flips = []
         else:
-            raise RuntimeError(f"{lay.get('kind')} pattern not supported")
-        self.doc.recompute()
-        if not feat.isValid():
-            raise RuntimeError("FreeCAD could not pattern the seed feature")
-        add = not seed.isDerivedFrom("PartDesign::FeatureSubtractive")
-        return feat, self.score(feat, add)
+            raise RuntimeError(f"{k} pattern not supported")
+        feat.Label = f["name"]
+        cands = []
+        for seeds in self.seed_sets():
+            combos = [{}]
+            for prop, vals in flips:
+                combos = [dict(c, **{prop: x}) for c in combos for x in vals]
+            for c in combos:
+                def s(o, seeds=seeds, c=c):
+                    o.Originals = seeds
+                    for kk, vv in c.items():
+                        setattr(o, kk, vv)
+                cands.append(s)
+        sc = self.choose(feat, cands, True, delta=True)
+        if sc < -1:
+            raise RuntimeError("FreeCAD could not pattern the seed features")
+        n = len(feat.Originals)
+        if n > 1:
+            self.last_note = f"agrees {sc * 100:.2f}% with the exact solid (seeds: last {n} features)"
+        return feat, sc
+
+    def pattern_run(self, feat, run, n):
+        sp = run["spacing"]
+        if sp.get("kind") != "pitch":
+            raise RuntimeError(f"pattern spacing {sp.get('kind')} not supported")
+        cnt, cexpr = self.param(sp["value"]["count"])
+        pitch, pexpr = self.param(sp["value"]["pitch"])
+        if cnt is None or pitch is None:
+            raise RuntimeError("pattern count/spacing not decoded")
+        props = feat.PropertiesList
+        if f"Mode{n}" in props and f"Offset{n}" in props and "Spacing" in feat.getEnumerationsOfProperty(f"Mode{n}"):
+            setattr(feat, f"Mode{n}", "Spacing"); setattr(feat, f"Offset{n}", pitch)
+            if pexpr: feat.setExpression(f"Offset{n}", pexpr)
+        else:
+            setattr(feat, f"Length{n}", pitch * (cnt - 1))
+            if pexpr and cexpr: feat.setExpression(f"Length{n}", f"{pexpr} * ({cexpr} - 1)")
+        setattr(feat, f"Occurrences{n}", int(cnt))
+        if cexpr: feat.setExpression(f"Occurrences{n}", cexpr)
 
     # -- run ----------------------------------------------------------------------
     def timeline(self):
@@ -1238,7 +1410,7 @@ class Builder:
                 if self.last_note_extra:
                     note += f" ({self.last_note_extra})"
                 self.report.append((f["name"], kind, "ok" if sc is None or sc > 0.999 else "approx", note))
-                if kind in ("extrude", "revolve", "hole"):
+                if kind in ("extrude", "revolve", "hole", "pattern"):
                     self.last_solid = feat
             except Exception as e:
                 self.undo_failed(f)
@@ -1290,16 +1462,138 @@ def compare(bodies, exact):
     return dev < MATCH_TOL, f"history {vr:.3f} mm³, exact {ve:.3f} mm³, deviation {dev * 100:.4f}%"
 
 
-def geometry_doc(path, name):
+def has_faces(shapes):
+    return any(not sh.isNull() and sh.Faces for sh in shapes)
+
+
+def geometry_doc(path, name, ir=None):
+    """The exact geometry of a part or assembly. When cadmpeg writes none (an
+    assembly whose parts live in other files, a part it cannot decode), an
+    assembly is built from its part files found next to it, or from the display
+    meshes SolidWorks saved in the file; with none of those it fails."""
     tmp = tempfile.mkdtemp(prefix="cadconv_sw_")
     try:
         solids, raw = exact_shape(path, tmp)
+        if not solids and not has_faces([raw]):
+            if ir is None:
+                try:
+                    ir = read_cadir(path, tmp)
+                except Exception as e:
+                    raise RuntimeError(f"cadmpeg decoded no geometry from this file ({e})")
+            return fallback_doc(path, name, ir, tmp)
     finally:
         shutil.rmtree(tmp, True)
     doc = App.newDocument("cadconv")
     shapes = solids or [raw]
     for k, s in enumerate(shapes):
         doc.addObject("Part::Feature", name if len(shapes) == 1 else f"{name}_{k + 1}").Shape = s
+    doc.recompute()
+    return doc
+
+
+def fallback_doc(path, name, ir, tmp):
+    model = ir.get("model", {})
+    defs = {p["id"]: p for p in model.get("product_definitions", [])}
+    if any(p.get("storage", {}).get("kind") == "external" for p in defs.values()):
+        doc, missing = parts_assembly(path, name, model, tmp)
+        if doc is not None:
+            return doc
+        log(f"component files not found next to the assembly: {', '.join(missing[:8])}"
+            + (f" and {len(missing) - 8} more" if len(missing) > 8 else ""))
+    doc = display_mesh_doc(name, model)
+    if doc is not None:
+        log("cadmpeg decoded no exact geometry; using the display meshes SolidWorks saved "
+            "in the file (triangles, not exact surfaces)")
+        return doc
+    n = len(ir.get("design", {}).get("sketches", []))
+    raise RuntimeError("cadmpeg decoded no geometry from this file"
+                       + (f" (only {n} sketch{'es' if n != 1 else ''})" if n else ""))
+
+
+def parts_assembly(path, name, model, tmp):
+    """(document, missing files): the assembly from its part files, placed by
+    the occurrence transforms; (None, missing) if a part file is not found."""
+    defs = {p["id"]: p for p in model.get("product_definitions", [])}
+    occs = {o["id"]: o for o in model.get("occurrences", [])}
+    root = next((p for p in defs.values() if p.get("storage", {}).get("kind") == "file"), None)
+    if root is None:
+        return None, ["(assembly root not decoded)"]
+    base = os.path.dirname(os.path.abspath(path))
+    index = {}
+    for r, _, files in os.walk(base):
+        for f in files:
+            index.setdefault(f.lower(), os.path.join(r, f))
+    local, missing = {}, []
+    for pid, p in defs.items():
+        st = p.get("storage", {})
+        if st.get("kind") == "external":
+            fn = re.split(r"[\\/]", st.get("path", ""))[-1]
+            if fn.lower() in index:
+                local[pid] = index[fn.lower()]
+            else:
+                missing.append(fn)
+    if missing:
+        return None, sorted(set(missing))
+    cache = {}
+
+    def part(fpath):
+        if fpath not in cache:
+            d = os.path.join(tmp, f"part{len(cache)}")
+            os.makedirs(d)
+            solids, raw = exact_shape(fpath, d)
+            cache[fpath] = Part.makeCompound(solids) if solids else raw
+        return cache[fpath]
+
+    doc = App.newDocument("cadconv")
+    asm = doc.addObject("App::Part", "Assembly")
+    asm.Label = name
+
+    def place(pdef, m, depth=0):
+        if depth > 20:
+            raise RuntimeError("assembly nesting too deep")
+        for oid in pdef.get("occurrences", []):
+            o = occs.get(oid)
+            if o is None or o.get("suppressed"):
+                continue
+            t = o.get("transform") or [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0]]
+            mo = App.Matrix(*t[0], *t[1], *t[2], 0, 0, 0, 1)
+            mm = m.multiply(mo)
+            proto = o.get("prototype")
+            if proto in local:
+                sh = part(local[proto]).copy()
+                sh.transformShape(mm, True)
+                f = doc.addObject("Part::Feature", "Part")
+                f.Label = o.get("name") or defs[proto].get("source_name", "Part")
+                f.Shape = sh
+                asm.addObject(f)
+            elif proto in defs:
+                place(defs[proto], mm, depth + 1)
+
+    place(root, App.Matrix())
+    doc.recompute()
+    return doc, []
+
+
+def display_mesh_doc(name, model):
+    """A mesh object from the display tessellation (triangle strips) in the file."""
+    tris = []
+    for t in model.get("tessellations", []):
+        m = t.get("mesh", {})
+        if m.get("kind") != "shaded_strips":
+            continue
+        for strip in m.get("strips", []):
+            pts = [(v["position"]["x"], v["position"]["y"], v["position"]["z"]) for v in strip]
+            for k in range(len(pts) - 2):
+                a, b, c = (pts[k], pts[k + 1], pts[k + 2]) if k % 2 == 0 else (pts[k + 1], pts[k], pts[k + 2])
+                if a != b and b != c and a != c:
+                    tris.append((a, b, c))
+    if not tris:
+        return None
+    import Mesh
+    doc = App.newDocument("cadconv")
+    o = doc.addObject("Mesh::Feature", name)
+    o.Label = f"{name} (display mesh)"
+    o.Mesh = Mesh.Mesh(tris)
     doc.recompute()
     return doc
 
@@ -1327,6 +1621,13 @@ def load_sldprt(path, history=True, verbose=False):
     doc = App.newDocument("cadconv")
     b = Builder(doc, ir, exact, name)
     b.run()
+    if not exact and not any(not bd.Shape.isNull() and bd.Shape.Solids for bd in b.bodies):
+        App.closeDocument(doc.Name)
+        tmp = tempfile.mkdtemp(prefix="cadconv_sw_")
+        try:
+            return fallback_doc(path, name, ir, tmp)
+        finally:
+            shutil.rmtree(tmp, True)
     ok, note = compare(b.bodies, exact)
     counts = {}
     for _, _, st, _ in b.report:
