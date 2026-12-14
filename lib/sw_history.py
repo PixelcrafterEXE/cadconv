@@ -30,6 +30,8 @@ V = App.Vector
 GEO_TOL = 1e-5          # mm: a constraint must not move geometry more than this
 DEBUG = bool(os.environ.get("CADCONV_DEBUG"))
 DRESS_BUDGET = 120      # s: edge search per fillet/chamfer set
+BAD_SCORE = 0.2         # a feature agreeing less than this with the exact solid is left out
+FIT_BUDGET = 60         # s: sketch plane fitting per sketch
 MATCH_TOL = 1e-4        # symmetric difference / exact volume for "history == exact"
 
 
@@ -190,6 +192,16 @@ class Builder:
         self.report = []         # (feature, kind, status, note)
         self.from_exact = set()  # features whose depth was read off the exact solid
         self.trial_sketches = set()
+        self._frames = None
+        self.frame_notes = {}
+        self.cyl_axes = [(fc.Surface.Center, fc.Surface.Axis) for so in exact for fc in so.Faces
+                         if fc.Surface.__class__.__name__ == "Cylinder"]
+
+    def add_report(self, entry):
+        """(feature, kind, status, note); printed at once, so a crash shows where."""
+        self.report.append(entry)
+        n, k, st, nt = entry
+        log(f"  {n} [{k}]: {st}" + (f" — {nt}" if nt else ""))
 
     # -- parameters ---------------------------------------------------------
     def owner_name(self, p):
@@ -314,13 +326,172 @@ class Builder:
                     return frame_placement(V(0, 0, 0), x, y)
         return None
 
+    # -- sketch planes cadmpeg does not resolve, or resolves wrongly --------------
+    def sketch_points(self, sid):
+        """(points on the sketch's curves, free points) in sketch coordinates."""
+        on, free = [], []
+        P = lambda d: V(d["u"], d["v"], 0)
+        for e in self.ents.get(sid, []):
+            if e.get("construction"):
+                continue
+            g = e["definition"].get("value", {}); k, v = g.get("kind"), g.get("value")
+            if k == "line":
+                a, b = P(v["start"]), P(v["end"])
+                on += [a, b, (a + b) * 0.5]
+            elif k in ("circle", "arc"):
+                c, r = P(v["center"]), v["radius"]
+                if k == "circle":
+                    on += [c + V(r, 0, 0), c + V(0, r, 0), c - V(r, 0, 0)]
+                else:
+                    a0, a1 = v["start"], v["end"]
+                    m = 0.5 * (a0 + (a1 if a1 > a0 else a1 + 2 * math.pi))
+                    on.append(c + V(r * math.cos(m), r * math.sin(m), 0))
+                free.append(c)
+            elif k == "point" and not e.get("roles"):
+                free.append(P(v))
+        uniq = lambda ps: list({(round(q.x, 6), round(q.y, 6)): q for q in ps}.values())
+        return uniq(on)[:30], uniq(free)[:30]
+
+    def frame_score(self, pts, pl, beat=-1.0):
+        """Share of the sketch's points that land on the exact solid: points of
+        curves on its boundary, centres and free points on a cylinder's axis.
+        Stops early (returning a lower bound) once it cannot exceed beat."""
+        on, free = pts
+        n = len(on) + len(free)
+        if not n:
+            return 0
+        bb = self.exact_c.BoundBox
+        bb = App.BoundBox(bb.XMin - 1e-3, bb.YMin - 1e-3, bb.ZMin - 1e-3, bb.XMax + 1e-3, bb.YMax + 1e-3, bb.ZMax + 1e-3)
+        hit = done = 0
+        for q in on:
+            p = pl.multVec(q)
+            if bb.isInside(p) and self.exact_faces.distToShape(Part.Vertex(p))[0] < 1e-3:
+                hit += 1
+            done += 1
+            if (hit + n - done) / n <= beat:
+                return hit / n
+        for q in free:
+            p = pl.multVec(q)
+            if any(((p - c) - a * (p - c).dot(a)).Length < 1e-3 for c, a in self.cyl_axes):
+                hit += 1
+            done += 1
+            if (hit + n - done) / n <= beat:
+                return hit / n
+        return hit / n
+
+    def frame_candidates(self):
+        if self._frames is not None:
+            return self._frames
+        fr = []
+        for x, y in PRINCIPAL.values():
+            for sx, sy in ((1, 1), (-1, 1), (1, -1), (-1, -1)):
+                fr.append((V(0, 0, 0), x * sx, y * sy))
+        for s in self.design["sketches"]:
+            r = s.get("plane", {}).get("resolved")
+            if r:
+                fr.append((vec(r["origin"]), vec(r["x_axis"]), vec(r["y_axis"])))
+        for f in self.design["features"]:
+            el = f.get("definition", {}).get("operation", {}).get("value", {})
+            el = el.get("element", {}) if isinstance(el, dict) else {}
+            r = el.get("value", {}).get("resolved") if isinstance(el.get("value"), dict) else None
+            if r and "x_axis" in r and "y_axis" in r:
+                fr.append((vec(r["origin"]), vec(r["x_axis"]), vec(r["y_axis"])))
+        # principal frames moved onto each planar face of the exact solid
+        planes = set()
+        for so in self.exact:
+            for fc in so.Faces:
+                if fc.Surface.__class__.__name__ == "Plane":
+                    a = fc.Surface.Axis
+                    planes.add((round(a.x, 6), round(a.y, 6), round(a.z, 6),
+                                round(fc.Surface.Position.dot(a), 6)))
+        for ax, ay, az, d in planes:
+            nrm = V(ax, ay, az)
+            for x, y in PRINCIPAL.values():
+                if abs(abs(x.cross(y).dot(nrm)) - 1) < 1e-6:
+                    for sx, sy in ((1, 1), (1, -1), (-1, 1), (-1, -1)):
+                        fr.append((nrm * d, x * sx, y * sy))
+        out, seen = [], set()
+        for o, x, y in fr:
+            key = tuple(round(c, 4) for c in (o.x, o.y, o.z, x.x, x.y, x.z, y.x, y.y, y.z))
+            if key not in seen:
+                seen.add(key); out.append(frame_placement(o, x, y))
+        self._frames = out
+        return out
+
+    def retry_frames(self, feat, sk, cands, additive, sc):
+        """A feature that agrees poorly: try its sketch on the frames the sketch
+        fits best (cadmpeg's frame can be wrong); keep the best result."""
+        if not self.exact or any(o != feat and o.isDerivedFrom("PartDesign::FeatureAddSub")
+                                 and getattr(o, "Profile", None) and o.Profile[0] == sk for o in sk.InList):
+            return sc
+        sid = next((k for k, v in self.sketches.items() if v == sk), None)
+        if sid is None:
+            return sc
+        pts = self.sketch_points(sid)
+        orig = sk.Placement
+        ranked = []
+        t0 = time.monotonic()
+        for cand in self.frame_candidates():
+            if time.monotonic() - t0 > FIT_BUDGET:
+                break
+            fs = self.frame_score(pts, cand, beat=0.9)
+            if fs >= 0.9:
+                ranked.append((fs, cand))
+        ranked.sort(key=lambda x: -x[0])
+        best, bpl = sc, orig
+        for _, cand in ranked[:4]:
+            sk.Placement = cand
+            sk.recompute()
+            s2 = self.choose(feat, cands, additive)
+            if s2 > best + 0.05:
+                best, bpl = s2, cand
+        sk.Placement = bpl
+        sk.recompute()
+        if bpl != orig:
+            self.choose(feat, cands, additive)
+            self.frame_notes[sid] = "decoded plane gives a feature that does not fit; plane fitted to the exact solid"
+            self.last_note_extra = ((self.last_note_extra + "; ") if self.last_note_extra else "") + \
+                "sketch plane fitted to the exact solid"
+        else:
+            self.choose(feat, cands, additive)
+        return best
+
+    def fit_frame(self, sid, pl):
+        """The sketch frame, checked against the exact solid; a better fitting
+        candidate frame replaces a missing or wrong one."""
+        if not self.exact:
+            return pl
+        pts = self.sketch_points(sid)
+        if not pts[0] and not pts[1]:
+            return pl
+        cur = self.frame_score(pts, pl) if pl is not None else -1
+        # a decoded frame is only replaced when hardly any of the sketch fits it
+        # (a sketch inside the body, e.g. for a two-way cut, fits no boundary)
+        if cur >= 0.25:
+            return pl
+        best, bs = None, cur
+        t0 = time.monotonic()
+        for cand in self.frame_candidates():
+            if time.monotonic() - t0 > FIT_BUDGET:
+                break
+            sc = self.frame_score(pts, cand, beat=max(bs, 0.5))
+            if sc > bs:
+                best, bs = cand, sc
+                if sc >= 0.999:
+                    break
+        if best is not None and bs >= (0.5 if pl is None else 0.9):
+            self.frame_notes[sid] = ("plane not decoded" if pl is None else "decoded plane does not fit") + \
+                f", plane fitted to the exact solid ({bs * 100:.0f}% of the sketch on it)"
+            return best
+        return pl
+
     def get_sketch(self, sid, label=None):
         if sid in self.sketches:
             return self.sketches[sid]
         s = self.sketch_ir.get(sid)
         if s is None:
             raise RuntimeError(f"sketch {sid} not decoded")
-        pl = self.sketch_frame(s)
+        pl = self.fit_frame(sid, self.sketch_frame(s))
         if pl is None:
             raise RuntimeError("sketch plane not resolved")
         if self.body is None:
@@ -916,6 +1087,9 @@ class Builder:
         if sc < -1 and self.recover_profile(sk):
             sc = self.choose(feat, cands, additive=not cut)
             self.last_note_extra = "profile curves taken from the exact solid"
+        if 0 <= sc < 0.5 or sc < -1:
+            prof = feat.Profile[0] if isinstance(feat.Profile, tuple) and feat.Profile else sk
+            sc = self.retry_frames(feat, prof, cands, not cut, sc)
         if feat.Name in self.from_exact:
             self.last_note_extra = ((self.last_note_extra + "; ") if self.last_note_extra else "") + \
                 "end condition not readable, depth taken from the exact solid"
@@ -930,6 +1104,11 @@ class Builder:
             if k:
                 return k
         return "cut" if re.match(r"(?i)cut", f.get("name", "")) else "join"
+
+    def has_earlier_solid(self, feat):
+        """Whether feat builds on an earlier solid (it is not a body's first feature)."""
+        bf = getattr(feat, "BaseFeature", None)
+        return bf is not None and not bf.Shape.isNull() and bf.Shape.Volume > 1e-9
 
     def body_has_solid_before(self, feat):
         b = feat.getParentGeoFeatureGroup()
@@ -1281,15 +1460,24 @@ class Builder:
                 raise RuntimeError("pattern direction not resolved")
             feat.Direction = (self.datum_line(V(0, 0, 0), vec(d), f"{f['name']} direction"), [""])
             self.pattern_run(feat, first["run"], "")
+            flips = [("Reversed", (False, True))]
             if v.get("second"):
                 sec = v["second"]
-                d2 = sec["direction"].get("resolved")
-                if "Direction2" not in feat.PropertiesList or not d2:
+                if "Direction2" not in feat.PropertiesList:
                     raise RuntimeError("two-direction linear patterns need FreeCAD with Direction2")
-                feat.Direction2 = (self.datum_line(V(0, 0, 0), vec(d2), f"{f['name']} direction 2"), [""])
+                d2 = sec["direction"].get("resolved")
+                if d2:
+                    dirs = [vec(d2)]
+                else:               # not decoded: an axis square to the first direction
+                    d1 = vec(d)
+                    dirs = [a for a in (V(1, 0, 0), V(0, 1, 0), V(0, 0, 1)) if abs(a.dot(d1)) < 1e-6]
+                lines = [(self.datum_line(V(0, 0, 0), x, f"{f['name']} direction 2"), [""]) for x in dirs]
+                feat.Direction2 = lines[0]
                 self.pattern_run(feat, sec["run"], "2")
-            flips = [("Reversed", (False, True))] + ([("Reversed2", (False, True))]
-                                                     if v.get("second") and "Reversed2" in feat.PropertiesList else [])
+                if len(lines) > 1:
+                    flips.append(("Direction2", lines))
+                if "Reversed2" in feat.PropertiesList:
+                    flips.append(("Reversed2", (False, True)))
         elif k in ("circular", "polar"):
             feat = body.newObject("PartDesign::PolarPattern", f["name"].replace("-", "_"))
             ax = v.get("axis", {}).get("resolved")
@@ -1336,6 +1524,11 @@ class Builder:
         sc = self.choose(feat, cands, True, delta=True)
         if sc < -1:
             raise RuntimeError("FreeCAD could not pattern the seed features")
+        if "Direction2" in feat.PropertiesList:
+            used = feat.Direction2[0] if feat.Direction2 else None
+            for o in list(self.body.Group):
+                if o.isDerivedFrom("PartDesign::Line") and o.Label == f"{f['name']} direction 2" and o != used:
+                    self.body.removeObject(o); self.doc.removeObject(o.Name)
         n = len(feat.Originals)
         if n > 1:
             self.last_note = f"agrees {sc * 100:.2f}% with the exact solid (seeds: last {n} features)"
@@ -1381,21 +1574,22 @@ class Builder:
             if kind == "datum":
                 continue
             if f.get("suppressed", {}).get("value"):
-                self.report.append((f["name"], kind, "suppressed", "")); continue
+                self.add_report((f["name"], kind, "suppressed", "")); continue
             if kind == "sketch":
                 try:
                     sk = self.get_sketch(op["value"], f["name"])
                     n_ok, n_all, n_rel = self.sk_stats
-                    self.report.append((f["name"], kind, "ok",
+                    self.add_report((f["name"], kind, "ok",
                                         f"{len(sk.Geometry)} geometry, {sk.ConstraintCount} constraints "
                                         f"({n_rel} SolidWorks relations, {n_ok}/{n_all} mapped ones kept), "
-                                        f"{sk.solve() == 0 and 'solves' or 'does not solve'}"))
+                                        f"{sk.solve() == 0 and 'solves' or 'does not solve'}"
+                                        + (f"; {self.frame_notes[op['value']]}" if op['value'] in self.frame_notes else "")))
                 except Exception as e:
-                    self.report.append((f["name"], kind, "skipped", str(e)))
+                    self.add_report((f["name"], kind, "skipped", str(e)))
                 continue
             h = handlers.get(kind)
             if h is None:
-                self.report.append((f["name"], kind, "unsupported", "")); continue
+                self.add_report((f["name"], kind, "unsupported", "")); continue
             self.last_note = ""
             self.last_note_extra = ""
             tx = f"cadconv {f['name']}"
@@ -1406,15 +1600,19 @@ class Builder:
                     raise RuntimeError("FreeCAD could not build it in any reading")
                 if not feat.isValid():
                     raise RuntimeError("feature does not recompute")
+                if sc is not None and sc < BAD_SCORE and self.has_earlier_solid(feat):
+                    # worse than no feature: e.g. a cut that removes the body
+                    raise RuntimeError(f"left out: its best reading agrees only {sc * 100:.2f}% "
+                                       f"with the exact solid")
                 note = self.last_note or (f"agrees {sc * 100:.2f}% with the exact solid" if sc is not None else "")
                 if self.last_note_extra:
                     note += f" ({self.last_note_extra})"
-                self.report.append((f["name"], kind, "ok" if sc is None or sc > 0.999 else "approx", note))
+                self.add_report((f["name"], kind, "ok" if sc is None or sc > 0.999 else "approx", note))
                 if kind in ("extrude", "revolve", "hole", "pattern"):
                     self.last_solid = feat
             except Exception as e:
                 self.undo_failed(f)
-                self.report.append((f["name"], kind, "failed", str(e)))
+                self.add_report((f["name"], kind, "failed", str(e)))
         self.doc.recompute()
 
     def undo_failed(self, f):
@@ -1635,8 +1833,6 @@ def load_sldprt(path, history=True, verbose=False):
     lines = [f"{n} [{k}]: {st}" + (f" — {nt}" if nt else "") for n, k, st, nt in b.report]
     summary = (f"history {'matches' if ok else 'differs from'} the exact solid ({note}); features: "
                + ", ".join(f"{v} {k}" for k, v in sorted(counts.items())))
-    for ln in lines:
-        log("  " + ln)
     log(summary)
     rep = doc.addObject("App::TextDocument", "Report")
     rep.Label = "SolidWorks import report"

@@ -24,7 +24,8 @@ cadconv --list                         # FreeCAD's import/export formats
 | `--no-history` | SolidWorks parts: exact solid only, no feature history |
 
 Every input file is converted in its own FreeCAD process, so a crash or a hang
-only affects that file. Each file gets one result line (`cadconv: OK …`,
+only affects that file. A hang is ended after `--timeout` seconds, together with
+any cadmpeg process it started. Each file gets one result line (`cadconv: OK …`,
 `cadconv: FAIL …: reason` or `cadconv: SKIP …`), then a summary. The exit status
 is 1 if any file failed. cadconv never writes an empty file: an import that yields
 no geometry fails. The output is written to a temporary file first and then
@@ -71,12 +72,19 @@ cadmpeg's decoded design (`cadmpeg dump`):
   spreadsheet, and the feature or constraint is bound to it, so changing the cell
   changes the model.
 
-Where the file leaves an interpretation open (an end condition cadmpeg cannot
-read, the side of a cut, a pattern's seeds or direction, which edges a fillet
-rounds, which of two decoded sketches is the profile), cadconv tries the
-candidates and keeps the one whose material agrees best with the exact solid
-(`cadmpeg convert`). Depths that cannot be read are taken from the exact solid
-and are not bound to a parameter.
+Where the file leaves an interpretation open, cadconv tries the candidates and
+keeps the one whose material agrees best with the exact solid (from
+`cadmpeg convert`). Such open points include an end condition cadmpeg cannot
+read, the side of a cut, a pattern's seeds or second direction, which edges a
+fillet rounds, and which of two decoded sketches is the profile. Depths that
+cannot be read are taken from the exact solid and are not bound to a parameter.
+A sketch plane may be missing from the decoded design, or so wrong that almost
+none of the sketch lies on the part. In that case the plane is fitted to the
+exact solid from the principal planes, the other sketches' and datum frames, and
+the part's planar faces. Holes positioned in 3D sketches get one sketch and one
+Hole per plane, with their axes taken from the exact solid. A later feature whose
+best reading agrees with nearly none of the exact solid is left out and reported
+as failed, rather than kept as wrong geometry.
 
 At the end, the rebuilt bodies are compared with the exact solid (the volume of
 their symmetric difference). If they match, the history is the result. If not,
