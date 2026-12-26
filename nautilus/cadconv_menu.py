@@ -4,14 +4,22 @@ Right-click one or more CAD files -> Convert to -> STEP / IGES / BREP / STL /
 OBJ / 3MF / FreeCAD. The result is written next to each file (an existing
 result is never overwritten: the file is skipped and the notification says
 so). SolidWorks parts converted to FreeCAD get their feature history.
-Conversion runs in the background; a notification reports the outcome.
+Conversion runs in the background. Meanwhile the window shows a spinner, the
+current step and a Cancel button; a message or notification tells the outcome.
 """
 import os
 import shutil
 import subprocess
 import threading
+import time
 
-from gi.repository import GObject, Nautilus
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, GLib, GObject, Gtk, Nautilus, Pango  # noqa: E402
+
+PROGRESS = "cadconv: PROGRESS "
 
 # what cadconv reads: FreeCAD importers, InventorLoader (Inventor, ACIS), and
 # cadmpeg (SolidWorks; and as fallback CATIA, NX/Creo, Solid Edge, IronCAD,
@@ -55,39 +63,145 @@ def _notify(title, body, icon="document-save"):
         subprocess.Popen(["notify-send", "-a", "Files", "-i", icon, title, body])
 
 
-def _convert(fmt, paths):
-    exe = shutil.which("cadconv")
-    if not exe:
-        _notify("Conversion failed", "cadconv is not installed", "dialog-error")
-        return
-    n = len(paths)
-    what = os.path.basename(paths[0]) if n == 1 else f"{n} files"
-    _notify(f"Converting {what} to {fmt.upper()}", "This runs in the background.", "emblem-synchronizing")
-    try:
-        r = subprocess.run([exe, "-t", fmt, *paths], capture_output=True, text=True, errors="replace")
-    except Exception as e:
-        _notify("Conversion failed", str(e), "dialog-error")
-        return
-    lines = [ln for ln in r.stdout.splitlines() if ln.startswith("cadconv:")]
-    ok = [ln for ln in lines if ln.startswith("cadconv: OK")]
-    fail = [ln[len("cadconv: FAIL "):] for ln in lines if ln.startswith("cadconv: FAIL")]
-    skip = [ln for ln in lines if ln.startswith("cadconv: SKIP")]
-    notes = [ln.split("sw: ", 1)[1] for ln in lines if "sw: history " in ln]
-    body = []
-    if ok:
-        body.append(f"{len(ok)} converted")
-    if skip:
-        body.append(f"{len(skip)} skipped (result exists)")
-    for ln in fail[:3]:
-        body.append("Failed: " + ln.replace(os.path.dirname(paths[0]) + "/", ""))
-    body += notes[:3]
-    _notify(f"{what} → {fmt.upper()}" + (" failed" if fail and not ok else ""),
-            "\n".join(body) or "nothing to do", "dialog-error" if fail and not ok else "document-save")
+def _find(widget, kind):
+    """The first widget of that kind inside another one."""
+    if isinstance(widget, kind):
+        return widget
+    child = widget.get_first_child()
+    while child:
+        found = _find(child, kind)
+        if found:
+            return found
+        child = child.get_next_sibling()
+    return None
+
+
+class Job:
+    """One conversion. While it runs, the Files window shows a spinner, what is
+    being done, the elapsed time and a Cancel button. If that isn't possible, or
+    the window is closed meanwhile, a notification tells the outcome."""
+
+    def __init__(self, fmt, paths):
+        self.fmt, self.paths = fmt, paths
+        n = len(paths)
+        self.what = os.path.basename(paths[0]) if n == 1 else f"{n} files"
+        self.proc = None
+        self.cancelled = False
+        self.step = "starting"
+        self.began = time.monotonic()
+        self.app = Gtk.Application.get_default()
+        self.window = self.app.get_active_window() if self.app else None
+        self.overlay = self.toast = self.label = None
+        if self.app:
+            self.app.hold()                 # Files must not quit before it is done
+        try:
+            self._show()
+        except Exception as e:              # Files may have changed: never fail because of this
+            print(f"cadconv: {e}")
+            self.toast = None
+        if not self.toast:
+            _notify(f"Converting {self.what} to {fmt.upper()}", "This runs in the background.", "emblem-synchronizing")
+        self.timer = GLib.timeout_add(250, self._tick)
+        threading.Thread(target=self._run, daemon=True).start()
+
+    def _show(self):
+        self.overlay = _find(self.window, Adw.ToastOverlay) if self.window else None
+        if not self.overlay:
+            return
+        box = Gtk.Box(spacing=12)
+        spinner = Gtk.Spinner(spinning=True)
+        self.label = Gtk.Label(xalign=0, ellipsize=Pango.EllipsizeMode.MIDDLE, css_classes=["numeric"])
+        box.append(spinner)
+        box.append(self.label)
+        self.toast = Adw.Toast(custom_title=box, timeout=0, button_label="Cancel", priority=Adw.ToastPriority.HIGH)
+        self.toast.connect("button-clicked", lambda _t: self.cancel())
+        self.toast.connect("dismissed", self._on_dismissed)
+        self._tick()
+        self.overlay.add_toast(self.toast)
+
+    def _on_dismissed(self, _toast):
+        self.toast = None                   # it goes on, a notification tells the outcome
+
+    def _tick(self):
+        if self.label:
+            s = int(time.monotonic() - self.began)
+            self.label.set_label(f"{self.what} → {self.fmt.upper()}: {self.step} … {s // 60}:{s % 60:02}")
+        return True
+
+    def cancel(self):
+        self.cancelled = True
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+
+    def _run(self):
+        """In a thread: nothing here may touch the window."""
+        lines, error = [], None
+        try:
+            exe = shutil.which("cadconv")
+            if not exe:
+                raise RuntimeError("cadconv is not installed")
+            self.proc = subprocess.Popen([exe, "--progress", "-t", self.fmt, *self.paths], text=True, errors="replace",
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if self.cancelled:
+                self.proc.terminate()
+            for line in self.proc.stdout:
+                line = line.rstrip("\n")
+                if line.startswith(PROGRESS):
+                    count, step = line[len(PROGRESS):].split(" ", 1)
+                    self.step = step if len(self.paths) == 1 else f"{count.replace('/', ' of ')}, {step}"
+                else:
+                    lines.append(line)
+            self.proc.wait()
+        except Exception as e:
+            error = str(e)
+        GLib.idle_add(self._done, lines, error)
+
+    def _done(self, lines, error):
+        GLib.source_remove(self.timer)
+        shown = self.toast is not None and self.window.get_mapped()
+        if self.toast:
+            self.toast.dismiss()
+        try:
+            self._report(lines, error, shown)
+        finally:
+            if self.app:
+                self.app.release()
+        return False
+
+    def _report(self, lines, error, shown):
+        lines = [ln for ln in lines if ln.startswith("cadconv:")]
+        ok = [ln for ln in lines if ln.startswith("cadconv: OK")]
+        fail = [ln[len("cadconv: FAIL "):] for ln in lines if ln.startswith("cadconv: FAIL")]
+        skip = [ln for ln in lines if ln.startswith("cadconv: SKIP")]
+        notes = [ln.split("sw: ", 1)[1] for ln in lines if "sw: history " in ln]
+        if self.cancelled:
+            body = ["Cancelled"] + ([f"{len(ok)} converted before that"] if ok else [])
+        elif error:
+            body = ["Failed: " + error]
+        else:
+            body = []
+            if ok:
+                body.append(f"{len(ok)} converted" if len(self.paths) > 1 else "converted")
+            if skip:
+                body.append(f"{len(skip)} skipped (result exists)" if len(self.paths) > 1 else "skipped, the result exists")
+            for ln in fail[:3]:
+                body.append("Failed: " + ln.replace(os.path.dirname(self.paths[0]) + "/", ""))
+            body += notes[:3]
+        bad = bool(error or fail) and not self.cancelled
+        # a short result fits into the window, unless the user looks at something else
+        if shown and self.window.is_active() and not bad and not notes:
+            toast = Adw.Toast(title=f"{self.what} → {self.fmt.upper()}: {', '.join(body) or 'nothing to do'}", use_markup=False)
+            self.overlay.add_toast(toast)
+            return
+        if self.cancelled:
+            return
+        _notify(f"{self.what} → {self.fmt.upper()}" + (" failed" if bad and not ok else ""),
+                "\n".join(body) or "nothing to do", "dialog-error" if bad and not ok else "document-save")
 
 
 class CadconvMenu(GObject.GObject, Nautilus.MenuProvider):
     def _activate(self, _item, fmt, paths):
-        threading.Thread(target=_convert, args=(fmt, paths), daemon=True).start()
+        Job(fmt, paths)
 
     def get_file_items(self, *args):
         files = args[-1]

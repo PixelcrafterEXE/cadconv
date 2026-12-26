@@ -17,7 +17,7 @@
   ...) are read with cadmpeg as well, also when a FreeCAD import fails.
   Each file is converted in its own FreeCAD process, so a crash only affects that file.
 """
-import argparse, json, os, signal, subprocess, sys, threading
+import argparse, glob, json, os, shutil, signal, subprocess, sys, threading, time
 __version__ = "0.1.0"
 signal.signal(signal.SIGPIPE, signal.SIG_DFL)  # cadconv --list | head
 
@@ -41,12 +41,61 @@ p.add_argument("-v", "--verbose", action="store_true"); p.add_argument("--list",
 p.add_argument("--timeout", type=int, default=600, help="seconds per file (default 600)")
 p.add_argument("--no-history", action="store_true",
                help="SolidWorks parts: import the exact solid only, no feature history")
+p.add_argument("--progress", action="store_true", help=argparse.SUPPRESS)   # for the Files menu
 a = p.parse_args()
 if not a.files and not a.list: p.print_help(); sys.exit(2)
 script = os.path.join(libdir(), "cadconv_fc.py")
 outdir = os.path.abspath(a.outdir) if a.outdir else None
 if outdir: os.makedirs(outdir, exist_ok=True)
 fmt = a.to.lstrip(".").lower()
+
+def stop(signum, _frame): sys.exit(128 + signum)     # runs the clean-up below
+signal.signal(signal.SIGTERM, stop); signal.signal(signal.SIGINT, stop)
+
+
+class Status:
+    """Shows what is going on: a live line in a terminal, or with --progress one
+    line per step, for programs. Nothing if the output is only redirected."""
+    FRAMES = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+
+    def __init__(self):
+        self.live = sys.stderr.isatty() and not a.verbose and not a.progress and os.environ.get("TERM") != "dumb"
+        self.lock = threading.Lock(); self.text = ""; self.began = 0; self.drawn = False
+        if self.live: threading.Thread(target=self._spin, daemon=True).start()
+
+    def file(self, i, n, path):
+        self.prefix = f"[{i}/{n}] " if n > 1 else ""
+        self.name = os.path.basename(path); self.i, self.n = i, n; self.began = time.monotonic()
+        self.step("starting FreeCAD")
+
+    def step(self, what):
+        with self.lock: self.text = f"{self.prefix}{self.name}: {what}"
+        if a.progress: print(f"cadconv: PROGRESS {self.i}/{self.n} {what}", flush=True)
+
+    def _spin(self):
+        k = 0
+        while True:
+            time.sleep(0.1); k += 1
+            with self.lock:
+                if not self.text: continue
+                s = int(time.monotonic() - self.began)
+                line = f"{self.FRAMES[k % len(self.FRAMES)]} {self.text} … {s // 60}:{s % 60:02}"
+                sys.stderr.write("\r\x1b[2K" + line[:shutil.get_terminal_size().columns - 1]); sys.stderr.flush()
+                self.drawn = True
+
+    def _clear(self):
+        if self.drawn: sys.stderr.write("\r\x1b[2K"); sys.stderr.flush(); self.drawn = False
+
+    def print(self, line):
+        if self.live and sys.stdout.isatty():      # short paths, for people
+            line = line.replace(os.path.join(os.getcwd(), ""), "")
+        with self.lock: self._clear(); print(line, flush=True)
+
+    def done(self):
+        with self.lock: self.text = ""; self._clear()
+
+
+status = Status()
 
 def run(files, listing=False):
     """Run one FreeCAD process; stream its result lines. Returns (rc, reported)."""
@@ -62,20 +111,25 @@ def run(files, listing=False):
         timed_out.set()
         try: os.killpg(proc.pid, signal.SIGKILL)
         except OSError: pass
+        for f in files:               # what it was just writing
+            for t in glob.glob(os.path.join(glob.escape(outdir or os.path.dirname(f)), f".*.cadconv-tmp-{proc.pid}.*")):
+                try: os.remove(t)
+                except OSError: pass
     timer = threading.Timer(a.timeout, kill); timer.daemon = True; timer.start()
     reported = False
     try:
         for line in proc.stdout:
             line = line.rstrip("\n")
+            if line.startswith("cadconv: STEP "): status.step(line[len("cadconv: STEP "):]); continue
             if line.startswith(("cadconv: OK", "cadconv: FAIL")): reported = True
             if line.startswith("cadconv: SKIP"): reported = "skip"
             if a.verbose or line.startswith(("cadconv:", "==")) or (listing and line.startswith("  ")):
-                print(line, flush=True)
+                status.print(line)
         rc = proc.wait()
     except BaseException:
         kill(); raise
     finally:
-        timer.cancel()
+        timer.cancel(); status.done()
     if timed_out.is_set():
         return "timeout", reported
     return rc, reported
@@ -84,10 +138,11 @@ if a.list:
     sys.exit(0 if run([], listing=True)[0] == 0 else 1)
 
 fails = skips = 0
-for f in a.files:
+for i, f in enumerate(a.files, 1):
     f = os.path.abspath(f)
     if not os.path.isfile(f):
         print(f"cadconv: FAIL {f}: no such file", flush=True); fails += 1; continue
+    status.file(i, len(a.files), f)
     rc, reported = run([f])
     if reported == "skip":
         skips += 1

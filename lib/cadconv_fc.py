@@ -274,6 +274,7 @@ def load_solidworks(path, ext):
     sys.path.insert(0, os.environ.get("CADCONV_LIB") or os.path.expanduser("~/.local/share/cadconv"))
     import sw_history
     if ext == "sldprt":
+        if args["fmt"] == "fcstd" and not args.get("no_history"): step("rebuilding the feature history")
         return sw_history.load_sldprt(path, history=args["fmt"] == "fcstd" and not args.get("no_history"),
                                       verbose=args.get("verbose"))
     name = os.path.splitext(os.path.basename(path))[0]
@@ -458,11 +459,11 @@ def export_objects(doc, ext):
     return objs
 
 def save(doc, out):
-    """Write doc to out via a temporary file next to it: a failed export never
+    """Write doc to out via a hidden temporary file next to it: a failed export never
     leaves an empty or partial file (nor removes an existing one)."""
     ext = os.path.splitext(out)[1][1:].lower()
     stem, dot_ext = os.path.splitext(out)
-    tmp = f"{stem}.cadconv-tmp-{os.getpid()}{dot_ext}"
+    tmp = os.path.join(os.path.dirname(stem), f".{os.path.basename(stem)}.cadconv-tmp-{os.getpid()}{dot_ext}")
     try:
         if ext == "fcstd":
             if not has_geometry(doc): raise RuntimeError("the imported model has no geometry to write")
@@ -494,6 +495,10 @@ if args.get("list"):
         for f in sorted(fn().keys()): print("  " + f)
     sys.stdout.flush(); os._exit(0)
 
+def step(what):
+    """Tell the front end what is going on."""
+    print(f"cadconv: STEP {what}", flush=True)
+
 fails = 0
 for src in args["files"]:
     base = os.path.basename(src)
@@ -507,7 +512,9 @@ for src in args["files"]:
     if os.path.exists(out) and not args["force"]:
         print(f"cadconv: SKIP {src} ({out} exists, use -f)", flush=True); continue
     try:
+        step("reading")
         doc = load(src)
+        step(f"writing {args['fmt'].upper()}")
         save(doc, out)
         info = ""
         try:
